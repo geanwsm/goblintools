@@ -1,5 +1,6 @@
 import codecs
 import csv
+import datetime
 import logging
 import os
 import posixpath
@@ -96,6 +97,25 @@ def _dbf_declares_code_page(file_path: str) -> bool:
     with open(file_path, "rb") as file:
         file.seek(_DBF_LANGUAGE_DRIVER_OFFSET)
         return file.read(1) not in (b"", b"\x00")
+
+
+def _xls_cell_text(cell, datemode: int) -> Optional[str]:
+    value = cell.value
+    if cell.ctype == xlrd.XL_CELL_DATE:
+        try:
+            moment = xlrd.xldate.xldate_as_datetime(value, datemode)
+        except (xlrd.xldate.XLDateError, ValueError, OverflowError):
+            return str(value)
+        if value < 1:
+            return moment.strftime("%H:%M")
+        if moment.time() == datetime.time(0, 0):
+            return moment.strftime("%d/%m/%Y")
+        return moment.strftime("%d/%m/%Y %H:%M")
+    if cell.ctype == xlrd.XL_CELL_NUMBER:
+        return str(int(value)) if float(value).is_integer() else str(value)
+    if value and not str(value).startswith('='):
+        return str(value)
+    return None
 
 def _has_meaningful_text(text: str) -> bool:
     """True if *text* has at least one letter, number, punctuation, symbol, or mark.
@@ -1889,9 +1909,9 @@ class TextExtractor(ThreadLocalStateMixin):
             for sheet in book.sheets():
                 for row_idx in range(sheet.nrows):
                     for cell in sheet.row(row_idx):
-                        value = cell.value
-                        if value and not str(value).startswith('='):
-                            texts.append(str(value))
+                        text = _xls_cell_text(cell, book.datemode)
+                        if text:
+                            texts.append(text)
             return ' '.join(texts)
         except Exception as e:
             logger.error(f"Error processing XLS file {file_path}: {e}")
