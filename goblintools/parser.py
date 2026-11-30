@@ -13,6 +13,7 @@ from bs4 import BeautifulSoup
 from striprtf.striprtf import rtf_to_text
 from dbfread import DBF
 from pptx import Presentation
+from pptx.shapes.group import GroupShape
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import IndirectObject
 
@@ -556,6 +557,43 @@ def _annotate_short_token_ratios(
     unit-heavy table scores ~0 while a fragmented prose page scores ~0.8."""
     for pe, txt in zip(report.pages, page_texts):
         pe.short_token_ratio = round(_whitespace_fragment_score(txt or ""), 3)
+
+
+_PPTX_MAX_GROUP_DEPTH = 32
+_PPTX_CELL_SEPARATOR = " | "
+
+
+def _pptx_paragraph_lines(text: str) -> List[str]:
+    return [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+
+
+def _pptx_table_lines(table) -> List[str]:
+    lines = []
+    for row in table.rows:
+        cells = [
+            " ".join(_pptx_paragraph_lines(cell.text))
+            for cell in row.cells
+            if not cell.is_spanned
+        ]
+        text = _PPTX_CELL_SEPARATOR.join(c for c in cells if c)
+        if text:
+            lines.append(text)
+    return lines
+
+
+def _pptx_shape_lines(shapes, depth: int, truncated: List[bool]) -> List[str]:
+    lines: List[str] = []
+    for shape in shapes:
+        if isinstance(shape, GroupShape):
+            if depth >= _PPTX_MAX_GROUP_DEPTH:
+                truncated[0] = True
+                continue
+            lines.extend(_pptx_shape_lines(shape.shapes, depth + 1, truncated))
+        elif getattr(shape, "has_table", False) and shape.has_table:
+            lines.extend(_pptx_table_lines(shape.table))
+        elif getattr(shape, "has_text_frame", False) and shape.has_text_frame:
+            lines.extend(_pptx_paragraph_lines(shape.text_frame.text))
+    return lines
 
 
 class TextExtractor(ThreadLocalStateMixin):
@@ -1481,12 +1519,16 @@ class TextExtractor(ThreadLocalStateMixin):
         """Extract text from PowerPoint files."""
         try:
             prs = Presentation(file_path)
-            texts = []
+            truncated = [False]
+            lines: List[str] = []
             for slide in prs.slides:
-                for shape in slide.shapes:
-                    if hasattr(shape, "text") and shape.text:
-                        texts.append(shape.text)
-            return ' '.join(texts)
+                lines.extend(_pptx_shape_lines(slide.shapes, 0, truncated))
+            if truncated[0]:
+                log_warning(
+                    logger,
+                    f"PPTX group nesting deeper than {_PPTX_MAX_GROUP_DEPTH} levels skipped in {file_path}",
+                )
+            return "\n".join(lines)
         except Exception as e:
             logger.error(f"Error processing PPTX file {file_path}: {e}")
             return ""
