@@ -1593,11 +1593,7 @@ class TextExtractor(ThreadLocalStateMixin):
         try:
             doc = load(file_path)
             return '\n'.join(
-                "".join(
-                    child.data
-                    for child in p.childNodes
-                    if child.nodeType == child.TEXT_NODE
-                )
+                teletype.extractText(p)
                 for p in doc.getElementsByType(P)
             )
         except Exception as e:
