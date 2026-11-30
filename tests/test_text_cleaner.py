@@ -75,3 +75,25 @@ def test_remove_text_noise_preserves_unicode():
     assert "ã" in cleaner.remove_text_noise("Ação   oficial")
     out = cleaner.remove_text_noise("São   Paulo")
     assert out == "São Paulo"
+
+
+TABLE_ROWS_19603380 = [
+    "99 | 001.036.412 | ESPÉCULO VAGINAL ESTÉRIL TAMANHO G | UN | 750, | 2,15 | 1.612,50",
+    "100 | 001.036.043 | ESPECULO VAGINAL TAM: M | UN | 750, | 2,02 | 1.515,00",
+    "97 | 001.009.056 | ESPARADRAPO 10X 4,5 | RL | 375, | 9,92 | 3.720,00",
+    "Lote 03 | R$ 12.345,67 | 1/2\" | 50% | Nº 14/2026 | 10x20cm | 0,5 mL",
+]
+
+
+@pytest.mark.parametrize("row", TABLE_ROWS_19603380)
+def test_remove_text_noise_keeps_table_rows_intact(row):
+    assert TextCleaner().remove_text_noise(row) == row
+
+
+def test_remove_text_noise_keeps_every_row_of_a_multiline_table():
+    table = "\n".join(TABLE_ROWS_19603380)
+    assert TextCleaner().remove_text_noise(table) == " ".join(TABLE_ROWS_19603380)
+
+
+def test_remove_text_noise_drops_dot_leaders_but_keeps_the_cell_values():
+    assert TextCleaner().remove_text_noise("Valor global ........ | 1.612,50") == "Valor global | 1.612,50"
