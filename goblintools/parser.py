@@ -1418,9 +1418,11 @@ class TextExtractor(ThreadLocalStateMixin):
             return self._extract_rtf(file_path)
         if detected == '.docx':
             return self._extract_docx(file_path)
+        if detected == '.odt':
+            return self._extract_odt(file_path)
         log_warning(
             logger,
-            f"DOC file {file_path} is not Word 97-2003, RTF or DOCX content; skipping.",
+            f"DOC file {file_path} is not Word 97-2003, RTF, DOCX or ODT content; skipping.",
         )
         return ""
 
