@@ -1,3 +1,4 @@
+import codecs
 import csv
 import logging
 import os
@@ -71,6 +72,22 @@ def _odt_text_blocks(doc):
 
 _OFFICE_COVERAGE_EXTENSIONS = frozenset({".docx", ".doc", ".pptx", ".odt"})
 
+
+_RTF_CODE_PAGE = re.compile(rb"\\ansicpg(\d+)")
+
+
+def _rtf_source_text(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    match = _RTF_CODE_PAGE.search(raw[:4096])
+    encoding = f"cp{match.group(1).decode()}" if match else "cp1252"
+    try:
+        codecs.lookup(encoding)
+    except LookupError:
+        encoding = "cp1252"
+    return raw.decode(encoding, errors="replace")
 
 def _has_meaningful_text(text: str) -> bool:
     """True if *text* has at least one letter, number, punctuation, symbol, or mark.
@@ -1805,8 +1822,8 @@ class TextExtractor(ThreadLocalStateMixin):
     def _extract_rtf(self, file_path: str) -> str:
         """Extract text from RTF files."""
         try:
-            with open(file_path, 'r') as file:
-                return rtf_to_text(file.read(), errors='ignore')
+            with open(file_path, 'rb') as file:
+                return rtf_to_text(_rtf_source_text(file.read()), errors='ignore')
         except Exception as e:
             logger.error(f"Error processing RTF file {file_path}: {e}")
             return ""
