@@ -18,6 +18,18 @@ from goblintools.log_policy import _set_suppress_warnings, log_warning
 logger = logging.getLogger(__name__)
 
 _OLE2_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_ODF_MIMETYPES = {
+    b"application/vnd.oasis.opendocument.text": ".odt",
+    b"application/vnd.oasis.opendocument.spreadsheet": ".ods",
+}
+_ODF_MIMETYPE_MAX_BYTES = 128
+
+
+def _odf_extension(archive: zipfile.ZipFile) -> Optional[str]:
+    info = archive.getinfo('mimetype')
+    if info.file_size > _ODF_MIMETYPE_MAX_BYTES:
+        return None
+    return _ODF_MIMETYPES.get(archive.read(info).strip())
 
 
 def _ole2_extension(file_path: str) -> Optional[str]:
@@ -111,6 +123,9 @@ class FileValidator:
                 try:
                     with zipfile.ZipFile(file_path, 'r') as zf:
                         names = set(zf.namelist())
+                        odf_extension = _odf_extension(zf) if 'mimetype' in names else None
+                    if odf_extension:
+                        return odf_extension
                     if 'word/document.xml' in names:
                         return '.docx'
                     if 'xl/workbook.xml' in names:

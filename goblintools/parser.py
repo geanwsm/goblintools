@@ -1,10 +1,14 @@
+import codecs
 import csv
+import datetime
 import logging
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import unicodedata
+import zipfile
 from collections import Counter
 from typing import Callable, Dict, List, Optional, Set, Tuple
 from pathlib import Path
@@ -13,6 +17,7 @@ from bs4 import BeautifulSoup
 from striprtf.striprtf import rtf_to_text
 from dbfread import DBF
 from pptx import Presentation
+from pptx.shapes.group import GroupShape
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import IndirectObject
 
@@ -21,16 +26,21 @@ from goblintools.pypdf_workarounds import apply_pypdf_extraction_workarounds, wi
 apply_pypdf_extraction_workarounds()
 import openpyxl
 import xlrd
-from odf import text, teletype
+from odf import teletype
+from odf.namespaces import TEXTNS
 from odf.opendocument import load
 from odf.text import P
 import docx
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.oxml import parse_xml
+from lxml.etree import XMLSyntaxError
 from PIL import Image, ImageSequence
 from goblintools.ocr_parser import OCRProcessor
 from goblintools.thread_state import ThreadLocalAttribute, ThreadLocalStateMixin
 from goblintools.config import GoblinConfig, OCRConfig
 from goblintools.log_policy import _set_suppress_warnings, log_warning
 from goblintools.file_handling import FileValidator
+from goblintools.office_coverage import OFFICE_COVERAGE_WARN_THRESHOLD, text_coverage
 from goblintools.ptbr_words import dict_hit_rate, is_probably_portuguese
 from goblintools.extraction_report import (
     CLEAN,
@@ -47,6 +57,65 @@ from goblintools.table_extractor import (
 
 logger = logging.getLogger(__name__)
 
+_ODT_TEXT_BLOCKS = frozenset({(TEXTNS, "p"), (TEXTNS, "h")})
+
+
+def _odt_text_blocks(doc):
+    roots = [doc.body] + [node for node in doc.topnode.childNodes if node is not doc.body]
+    stack = list(reversed(roots))
+    while stack:
+        node = stack.pop()
+        if node.nodeType != node.ELEMENT_NODE:
+            continue
+        if node.qname in _ODT_TEXT_BLOCKS:
+            yield node
+        stack.extend(reversed(node.childNodes))
+
+_OFFICE_COVERAGE_EXTENSIONS = frozenset({".docx", ".doc", ".pptx", ".odt"})
+
+
+_RTF_CODE_PAGE = re.compile(rb"\\ansicpg(\d+)")
+
+
+def _rtf_source_text(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    match = _RTF_CODE_PAGE.search(raw[:4096])
+    encoding = f"cp{match.group(1).decode()}" if match else "cp1252"
+    try:
+        codecs.lookup(encoding)
+    except LookupError:
+        encoding = "cp1252"
+    return raw.decode(encoding, errors="replace")
+
+_DBF_LANGUAGE_DRIVER_OFFSET = 29
+
+
+def _dbf_declares_code_page(file_path: str) -> bool:
+    with open(file_path, "rb") as file:
+        file.seek(_DBF_LANGUAGE_DRIVER_OFFSET)
+        return file.read(1) not in (b"", b"\x00")
+
+
+def _xls_cell_text(cell, datemode: int) -> Optional[str]:
+    value = cell.value
+    if cell.ctype == xlrd.XL_CELL_DATE:
+        try:
+            moment = xlrd.xldate.xldate_as_datetime(value, datemode)
+        except (xlrd.xldate.XLDateError, ValueError, OverflowError):
+            return str(value)
+        if value < 1:
+            return moment.strftime("%H:%M")
+        if moment.time() == datetime.time(0, 0):
+            return moment.strftime("%d/%m/%Y")
+        return moment.strftime("%d/%m/%Y %H:%M")
+    if cell.ctype == xlrd.XL_CELL_NUMBER:
+        return str(int(value)) if float(value).is_integer() else str(value)
+    if value and not str(value).startswith('='):
+        return str(value)
+    return None
 
 def _has_meaningful_text(text: str) -> bool:
     """True if *text* has at least one letter, number, punctuation, symbol, or mark.
@@ -558,6 +627,211 @@ def _annotate_short_token_ratios(
         pe.short_token_ratio = round(_whitespace_fragment_score(txt or ""), 3)
 
 
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_DOCX_MAX_NESTING_DEPTH = 32
+_DOCX_CELL_SEPARATOR = " | "
+_DOCX_SPACE_TAGS = frozenset({_W + "tab", _W + "ptab", _W + "br", _W + "cr"})
+_DOCX_SKIPPED_TAGS = frozenset({
+    _W + "del", _W + "delText", _W + "instrText", _W + "moveFrom",
+    _W + "pPr", _W + "rPr", _W + "sdtPr", _W + "sdtEndPr", _W + "tblPr", _W + "tcPr", _W + "trPr",
+})
+_DOCX_BLOCK_WRAPPERS = frozenset({_W + "sdt", _W + "sdtContent", _W + "customXml"})
+_DOCX_RAW_DOCUMENT = "word/document.xml"
+_DOCX_RAW_RELS = "word/_rels/document.xml.rels"
+_DOCX_RAW_MAX_PART_BYTES = 64_000_000
+_DOCX_NOTE_SEPARATOR_TYPES = frozenset({"separator", "continuationSeparator", "continuationNotice"})
+
+
+class _DocxTextWalker:
+    def __init__(self) -> None:
+        self.truncated = False
+
+    def blocks(self, container, depth: int = 0) -> List[str]:
+        if depth > _DOCX_MAX_NESTING_DEPTH:
+            self.truncated = True
+            return []
+        lines: List[str] = []
+        for child in container:
+            if child.tag == _W + "p":
+                lines.extend(self._paragraph(child, depth))
+            elif child.tag == _W + "tbl":
+                lines.extend(self._table(child, depth + 1))
+            elif child.tag in _DOCX_BLOCK_WRAPPERS:
+                lines.extend(self.blocks(child, depth + 1))
+            elif child.tag == _MC + "AlternateContent":
+                for branch in child:
+                    branch_lines = self.blocks(branch, depth + 1)
+                    if branch_lines:
+                        lines.extend(branch_lines)
+                        break
+        return lines
+
+    def related_parts(self, parts_of_type: Callable[[str], List[Tuple[str, bytes]]]) -> List[str]:
+        lines: List[str] = []
+        seen: Set[str] = set()
+        for reltype in (RT.HEADER, RT.FOOTER):
+            for part in parts_of_type(reltype):
+                root = self._parsed(*part)
+                text = "\n".join(self.blocks(root)) if root is not None else ""
+                if text and text not in seen:
+                    seen.add(text)
+                    lines.append(text)
+        for reltype in (RT.FOOTNOTES, RT.ENDNOTES):
+            for part in parts_of_type(reltype):
+                root = self._parsed(*part)
+                for note in root if root is not None else ():
+                    if note.get(_W + "type") not in _DOCX_NOTE_SEPARATOR_TYPES:
+                        lines.extend(self.blocks(note))
+        return lines
+
+    @staticmethod
+    def _parsed(partname: str, blob: bytes):
+        try:
+            return parse_xml(blob)
+        except (XMLSyntaxError, ValueError) as e:
+            log_warning(logger, f"Skipping unreadable DOCX part {partname}: {e}")
+            return None
+
+    def _paragraph(self, paragraph, depth: int) -> List[str]:
+        parts: List[str] = []
+        boxes: List = []
+        self._inline(paragraph, parts, boxes)
+        text = " ".join("".join(parts).split())
+        lines = [text] if text else []
+        for box in boxes:
+            lines.extend(self.blocks(box, depth + 1))
+        return lines
+
+    def _inline(self, element, parts: List[str], boxes: List) -> None:
+        for child in element:
+            tag = child.tag
+            if tag == _W + "t":
+                parts.append(child.text or "")
+            elif tag in _DOCX_SPACE_TAGS:
+                parts.append(" ")
+            elif tag == _W + "noBreakHyphen":
+                parts.append("-")
+            elif tag in _DOCX_SKIPPED_TAGS:
+                continue
+            elif tag == _W + "txbxContent":
+                boxes.append(child)
+            elif tag == _MC + "AlternateContent":
+                self._alternate(child, parts, boxes)
+            else:
+                self._inline(child, parts, boxes)
+
+    def _alternate(self, element, parts: List[str], boxes: List) -> None:
+        for branch in element:
+            branch_parts: List[str] = []
+            branch_boxes: List = []
+            self._inline(branch, branch_parts, branch_boxes)
+            if "".join(branch_parts).strip() or branch_boxes:
+                parts.extend(branch_parts)
+                boxes.extend(branch_boxes)
+                return
+
+    def _table(self, table, depth: int) -> List[str]:
+        if depth > _DOCX_MAX_NESTING_DEPTH:
+            self.truncated = True
+            return []
+        lines: List[str] = []
+        for row in self._unwrapped(table, _W + "tr"):
+            cells = [" ".join(self.blocks(cell, depth)) for cell in self._unwrapped(row, _W + "tc")]
+            text = _DOCX_CELL_SEPARATOR.join(c for c in cells if c)
+            if text:
+                lines.append(text)
+        return lines
+
+    def _unwrapped(self, element, tag: str):
+        for child in element:
+            if child.tag == tag:
+                yield child
+            elif child.tag in _DOCX_BLOCK_WRAPPERS:
+                yield from self._unwrapped(child, tag)
+
+
+def _docx_related_parts(document_part) -> Callable[[str], List[Tuple[str, bytes]]]:
+    def parts_of_type(reltype: str) -> List[Tuple[str, bytes]]:
+        return [
+            (str(rel.target_part.partname), rel.target_part.blob)
+            for rel in document_part.rels.values()
+            if not rel.is_external and rel.reltype == reltype
+        ]
+    return parts_of_type
+
+
+class _DocxRawPackage:
+    def __init__(self, archive: zipfile.ZipFile) -> None:
+        self._archive = archive
+        self._names = set(archive.namelist())
+        self._rels: List[Tuple[str, str]] = []
+        if _DOCX_RAW_RELS in self._names:
+            try:
+                rels = parse_xml(self._read(_DOCX_RAW_RELS))
+            except (XMLSyntaxError, ValueError) as e:
+                log_warning(logger, f"Skipping unreadable DOCX relationships {_DOCX_RAW_RELS}: {e}")
+                rels = ()
+            for rel in rels:
+                if rel.get("TargetMode") == "External":
+                    continue
+                target = rel.get("Target") or ""
+                name = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("word", target))
+                self._rels.append((rel.get("Type") or "", name))
+
+    def body(self):
+        return parse_xml(self._read(_DOCX_RAW_DOCUMENT)).find(_W + "body")
+
+    def parts_of_type(self, reltype: str) -> List[Tuple[str, bytes]]:
+        return [
+            ("/" + name, self._read(name))
+            for type_, name in self._rels
+            if type_ == reltype and name in self._names
+        ]
+
+    def _read(self, name: str) -> bytes:
+        if self._archive.getinfo(name).file_size > _DOCX_RAW_MAX_PART_BYTES:
+            raise ValueError(f"DOCX part {name} exceeds {_DOCX_RAW_MAX_PART_BYTES} bytes")
+        return self._archive.read(name)
+
+
+_PPTX_MAX_GROUP_DEPTH = 32
+_PPTX_CELL_SEPARATOR = " | "
+
+
+def _pptx_paragraph_lines(text: str) -> List[str]:
+    return [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+
+
+def _pptx_table_lines(table) -> List[str]:
+    lines = []
+    for row in table.rows:
+        cells = [
+            " ".join(_pptx_paragraph_lines(cell.text))
+            for cell in row.cells
+            if not cell.is_spanned
+        ]
+        text = _PPTX_CELL_SEPARATOR.join(c for c in cells if c)
+        if text:
+            lines.append(text)
+    return lines
+
+
+def _pptx_shape_lines(shapes, depth: int, truncated: List[bool]) -> List[str]:
+    lines: List[str] = []
+    for shape in shapes:
+        if isinstance(shape, GroupShape):
+            if depth >= _PPTX_MAX_GROUP_DEPTH:
+                truncated[0] = True
+                continue
+            lines.extend(_pptx_shape_lines(shape.shapes, depth + 1, truncated))
+        elif getattr(shape, "has_table", False) and shape.has_table:
+            lines.extend(_pptx_table_lines(shape.table))
+        elif getattr(shape, "has_text_frame", False) and shape.has_text_frame:
+            lines.extend(_pptx_paragraph_lines(shape.text_frame.text))
+    return lines
+
+
 class TextExtractor(ThreadLocalStateMixin):
     """Main class for handling text extraction from various file formats."""
 
@@ -708,6 +982,8 @@ class TextExtractor(ThreadLocalStateMixin):
 
         try:
             extracted_text = parser(file_path)
+            if file_extension in _OFFICE_COVERAGE_EXTENSIONS:
+                self._record_office_coverage(file_path, str(extracted_text or ""))
             if not extracted_text or not _has_meaningful_text(str(extracted_text)):
                 return ""
             path_for_tag = display_path if display_path is not None else file_path
@@ -716,6 +992,22 @@ class TextExtractor(ThreadLocalStateMixin):
         except Exception as e:
             logger.error(f"Error extracting text from {file_path}: {e}")
             return ""
+
+    def _record_office_coverage(self, file_path: str, extracted_text: str) -> None:
+        try:
+            coverage = text_coverage(file_path, extracted_text)
+        except Exception as e:
+            log_warning(logger, f"Could not compute text coverage for {file_path}: {e}")
+            return
+        if coverage is None:
+            return
+        self.last_extraction_report = ExtractionReport(path=file_path, text_coverage=coverage)
+        if coverage < OFFICE_COVERAGE_WARN_THRESHOLD:
+            log_warning(
+                logger,
+                f"Low text coverage {coverage:.0%} (below {OFFICE_COVERAGE_WARN_THRESHOLD:.0%}) in {file_path}: "
+                "part of the document text may have been lost",
+            )
 
     def extract_from_folder(self, folder_path: str) -> str:
         """
@@ -1305,8 +1597,9 @@ class TextExtractor(ThreadLocalStateMixin):
         report.recompute_overall()
         if report.demote_to_clean_if_fully_ocr_recovered():
             logger.info(
-                "%s: scanned PDF re-read end to end via OCR (%d page(s))",
+                "%s: OCR recovered %d of %d page(s)",
                 file_path,
+                sum(1 for pe in report.pages if pe.status == RECOVERED and pe.engine == "ocr"),
                 len(report.pages),
             )
         self.last_extraction_report = report
@@ -1418,9 +1711,11 @@ class TextExtractor(ThreadLocalStateMixin):
             return self._extract_rtf(file_path)
         if detected == '.docx':
             return self._extract_docx(file_path)
+        if detected == '.odt':
+            return self._extract_odt(file_path)
         log_warning(
             logger,
-            f"DOC file {file_path} is not Word 97-2003, RTF or DOCX content; skipping.",
+            f"DOC file {file_path} is not Word 97-2003, RTF, DOCX or ODT content; skipping.",
         )
         return ""
 
@@ -1457,12 +1752,42 @@ class TextExtractor(ThreadLocalStateMixin):
 
     def _extract_docx(self, file_path: str) -> str:
         """Extract text from DOCX files."""
+        walker = _DocxTextWalker()
         try:
-            doc = docx.Document(file_path)
-            return ' '.join(para.text for para in doc.paragraphs if para.text)
+            document = docx.Document(file_path)
         except Exception as e:
-            logger.error(f"Error processing DOCX file {file_path}: {e}")
-            return ""
+            lines = self._extract_docx_raw(file_path, walker, e)
+            if lines is None:
+                return ""
+        else:
+            try:
+                lines = walker.blocks(document.element.body)
+                lines.extend(walker.related_parts(_docx_related_parts(document.part)))
+            except Exception as e:
+                logger.error(f"Error processing DOCX file {file_path}: {e}")
+                return ""
+        if walker.truncated:
+            log_warning(
+                logger,
+                f"DOCX nesting deeper than {_DOCX_MAX_NESTING_DEPTH} levels skipped in {file_path}",
+            )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _extract_docx_raw(file_path: str, walker: "_DocxTextWalker", open_error: Exception) -> Optional[List[str]]:
+        try:
+            with zipfile.ZipFile(file_path) as archive:
+                package = _DocxRawPackage(archive)
+                body = package.body()
+                if body is None:
+                    raise ValueError("word/document.xml has no w:body")
+                lines = walker.blocks(body)
+                lines.extend(walker.related_parts(package.parts_of_type))
+        except Exception as e:
+            logger.error(f"Error processing DOCX file {file_path}: {open_error}; fallback read failed: {e}")
+            return None
+        log_warning(logger, f"python-docx could not open {file_path} ({open_error}); used fallback read of word/document.xml")
+        return lines
 
     def _extract_txt(self, file_path: str) -> str:
         """Extract text from plain text files."""
@@ -1481,12 +1806,16 @@ class TextExtractor(ThreadLocalStateMixin):
         """Extract text from PowerPoint files."""
         try:
             prs = Presentation(file_path)
-            texts = []
+            truncated = [False]
+            lines: List[str] = []
             for slide in prs.slides:
-                for shape in slide.shapes:
-                    if hasattr(shape, "text") and shape.text:
-                        texts.append(shape.text)
-            return ' '.join(texts)
+                lines.extend(_pptx_shape_lines(slide.shapes, 0, truncated))
+            if truncated[0]:
+                log_warning(
+                    logger,
+                    f"PPTX group nesting deeper than {_PPTX_MAX_GROUP_DEPTH} levels skipped in {file_path}",
+                )
+            return "\n".join(lines)
         except Exception as e:
             logger.error(f"Error processing PPTX file {file_path}: {e}")
             return ""
@@ -1512,7 +1841,7 @@ class TextExtractor(ThreadLocalStateMixin):
             doc = load(file_path)
             return ' '.join(
                 teletype.extractText(element)
-                for element in doc.getElementsByType(text.P)
+                for element in _odt_text_blocks(doc)
             )
         except Exception as e:
             logger.error(f"Error processing ODT file {file_path}: {e}")
@@ -1521,8 +1850,8 @@ class TextExtractor(ThreadLocalStateMixin):
     def _extract_rtf(self, file_path: str) -> str:
         """Extract text from RTF files."""
         try:
-            with open(file_path, 'r') as file:
-                return rtf_to_text(file.read(), errors='ignore')
+            with open(file_path, 'rb') as file:
+                return rtf_to_text(_rtf_source_text(file.read()), errors='ignore')
         except Exception as e:
             logger.error(f"Error processing RTF file {file_path}: {e}")
             return ""
@@ -1580,9 +1909,9 @@ class TextExtractor(ThreadLocalStateMixin):
             for sheet in book.sheets():
                 for row_idx in range(sheet.nrows):
                     for cell in sheet.row(row_idx):
-                        value = cell.value
-                        if value and not str(value).startswith('='):
-                            texts.append(str(value))
+                        text = _xls_cell_text(cell, book.datemode)
+                        if text:
+                            texts.append(text)
             return ' '.join(texts)
         except Exception as e:
             logger.error(f"Error processing XLS file {file_path}: {e}")
@@ -1593,11 +1922,7 @@ class TextExtractor(ThreadLocalStateMixin):
         try:
             doc = load(file_path)
             return '\n'.join(
-                "".join(
-                    child.data
-                    for child in p.childNodes
-                    if child.nodeType == child.TEXT_NODE
-                )
+                teletype.extractText(p)
                 for p in doc.getElementsByType(P)
             )
         except Exception as e:
@@ -1607,7 +1932,13 @@ class TextExtractor(ThreadLocalStateMixin):
     def _extract_dbf(self, file_path: str) -> str:
         """Extract text from DBF database files."""
         try:
-            dbf = DBF(file_path, load=True)
+            dbf = DBF(
+                file_path,
+                load=True,
+                encoding=None if _dbf_declares_code_page(file_path) else "cp1252",
+                ignore_missing_memofile=True,
+                char_decode_errors="replace",
+            )
             return ' '.join(
                 f"{key}: {value}"
                 for record in dbf
