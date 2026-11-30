@@ -89,6 +89,14 @@ def _rtf_source_text(raw: bytes) -> str:
         encoding = "cp1252"
     return raw.decode(encoding, errors="replace")
 
+_DBF_LANGUAGE_DRIVER_OFFSET = 29
+
+
+def _dbf_declares_code_page(file_path: str) -> bool:
+    with open(file_path, "rb") as file:
+        file.seek(_DBF_LANGUAGE_DRIVER_OFFSET)
+        return file.read(1) not in (b"", b"\x00")
+
 def _has_meaningful_text(text: str) -> bool:
     """True if *text* has at least one letter, number, punctuation, symbol, or mark.
 
@@ -1904,7 +1912,13 @@ class TextExtractor(ThreadLocalStateMixin):
     def _extract_dbf(self, file_path: str) -> str:
         """Extract text from DBF database files."""
         try:
-            dbf = DBF(file_path, load=True)
+            dbf = DBF(
+                file_path,
+                load=True,
+                encoding=None if _dbf_declares_code_page(file_path) else "cp1252",
+                ignore_missing_memofile=True,
+                char_decode_errors="replace",
+            )
             return ' '.join(
                 f"{key}: {value}"
                 for record in dbf
