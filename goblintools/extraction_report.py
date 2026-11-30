@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
 
 # per-page status
 CLEAN = "clean"
@@ -32,7 +32,9 @@ class ExtractionReport:
     """Confidence summary for the last ``TextExtractor.extract_from_file`` call.
 
     Populated for PDF and image inputs (one page per image frame, engine
-    ``ocr``). Reflects **only the last call made by the current thread** on the
+    ``ocr``) and for Office inputs (DOCX, PPTX, ODT), where ``text_coverage``
+    is the share of the document's visible words found in the extracted text
+    and ``pages`` is empty. Reflects **only the last call made by the current thread** on the
     extractor instance; other threads see their own result.
     """
 
@@ -40,6 +42,7 @@ class ExtractionReport:
     pages: List[PageExtraction] = field(default_factory=list)
     overall_status: str = OVERALL_CLEAN
     used_ocr: bool = False
+    text_coverage: Optional[float] = None
 
     @property
     def is_clean(self) -> bool:
