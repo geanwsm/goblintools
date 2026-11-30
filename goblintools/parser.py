@@ -1556,14 +1556,18 @@ class TextExtractor(ThreadLocalStateMixin):
     def _extract_xlsx(self, file_path: str) -> str:
         """Extract evaluated text content from Excel files."""
         try:
-            wb = openpyxl.load_workbook(file_path, data_only=True)
-            texts = []
-            for sheet in wb.worksheets:
-                for row in sheet.iter_rows(values_only=True):
-                    for cell in row:
-                        if cell is not None:
-                            texts.append(str(cell))
-            return ' '.join(texts)
+            wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
+            try:
+                texts = []
+                for sheet in wb.worksheets:
+                    sheet.reset_dimensions()
+                    for row in sheet.iter_rows(values_only=True):
+                        for cell in row:
+                            if cell is not None:
+                                texts.append(str(cell))
+                return ' '.join(texts)
+            finally:
+                wb.close()
         except Exception as e:
             logger.error(f"Error processing XLSX file {file_path}: {e}")
             return ""
