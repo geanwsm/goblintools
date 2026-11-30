@@ -21,7 +21,8 @@ from goblintools.pypdf_workarounds import apply_pypdf_extraction_workarounds, wi
 apply_pypdf_extraction_workarounds()
 import openpyxl
 import xlrd
-from odf import text, teletype
+from odf import teletype
+from odf.namespaces import TEXTNS
 from odf.opendocument import load
 from odf.text import P
 import docx
@@ -46,6 +47,20 @@ from goblintools.table_extractor import (
 )
 
 logger = logging.getLogger(__name__)
+
+_ODT_TEXT_BLOCKS = frozenset({(TEXTNS, "p"), (TEXTNS, "h")})
+
+
+def _odt_text_blocks(doc):
+    roots = [doc.body] + [node for node in doc.topnode.childNodes if node is not doc.body]
+    stack = list(reversed(roots))
+    while stack:
+        node = stack.pop()
+        if node.nodeType != node.ELEMENT_NODE:
+            continue
+        if node.qname in _ODT_TEXT_BLOCKS:
+            yield node
+        stack.extend(reversed(node.childNodes))
 
 
 def _has_meaningful_text(text: str) -> bool:
@@ -1512,7 +1527,7 @@ class TextExtractor(ThreadLocalStateMixin):
             doc = load(file_path)
             return ' '.join(
                 teletype.extractText(element)
-                for element in doc.getElementsByType(text.P)
+                for element in _odt_text_blocks(doc)
             )
         except Exception as e:
             logger.error(f"Error processing ODT file {file_path}: {e}")
