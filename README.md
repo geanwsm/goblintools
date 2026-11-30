@@ -567,6 +567,8 @@ Files with no extension or an unknown one (for example `EDITAL` or `anexo.bin`) 
 ### Spreadsheets
 `.xlsx`, `.xls`, `.ods`, `.dbf`
 
+`.xlsx` and `.xlsm` are streamed in read-only mode, so memory stays flat even when formatting spans thousands of empty columns.
+
 ### Presentations
 `.pptx`
 
@@ -725,6 +727,10 @@ The PDF's font maps character codes to custom glyph names with no working `/ToUn
 - **Out of scope**: Real-time streaming, document conversion to other formats, indexing/search, web scraping. OCR requires Tesseract (local) or AWS credentials (cloud). Table extraction from pure scans (Textract TABLES / img2table) is not included yet. Acting on `last_extraction_report` (e.g. writing `null` instead of a wrong value) is the consumer's responsibility.
 
 ---
+
+## Release highlights (0.16.1)
+
+- **XLSX/XLSM read in read-only mode**: the plain-text extractor used to load the whole workbook, building one styled cell object for every formatted cell, even empty ones. A 7.4 MB cost spreadsheet whose formatting spanned about 16,000 columns took 5.3 GB of RAM and killed a 4 GB worker. It is now streamed with `read_only=True`, the declared sheet dimension is reset so a wrong `<dimension>` tag cannot truncate the text, and the workbook is always closed. The same file peaks at about 120 MB, and the text is byte-for-byte identical.
 
 ## Release highlights (0.16.0)
 
