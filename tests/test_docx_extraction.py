@@ -41,7 +41,7 @@ def _tbl(rows):
     return f"<w:tbl>{trs}</w:tbl>"
 
 
-def _ooxml(tmp_path, body, parts=None, name="edital.docx", prolog=""):
+def _ooxml(tmp_path, body, parts=None, name="edital.docx", prolog="", extra_rels="", absolute_targets=False):
     parts = parts or {}
     overrides = [f'<Override PartName="/word/document.xml" ContentType="{CT}.document.main+xml"/>']
     rels = []
@@ -55,7 +55,8 @@ def _ooxml(tmp_path, body, parts=None, name="edital.docx", prolog=""):
             part = f"{kind}{index}.xml" if per_page else f"{kind}.xml"
             files[f"word/{part}"] = xml if xml.startswith("RAW:") else f"{prolog}<w:{element} {NS}>{xml}</w:{element}>"
             overrides.append(f'<Override PartName="/word/{part}" ContentType="{content_type}"/>')
-            rels.append(f'<Relationship Id="rId{rid}" Type="{REL}/{root_tag}" Target="{part}"/>')
+            target = f"/word/{part}" if absolute_targets else part
+            rels.append(f'<Relationship Id="rId{rid}" Type="{REL}/{root_tag}" Target="{target}"/>')
             rid += 1
     path = tmp_path / name
     with zipfile.ZipFile(path, "w") as archive:
@@ -73,12 +74,18 @@ def _ooxml(tmp_path, body, parts=None, name="edital.docx", prolog=""):
         archive.writestr(
             "word/_rels/document.xml.rels",
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            + "".join(rels) + "</Relationships>",
+            + "".join(rels) + extra_rels + "</Relationships>",
         )
         archive.writestr("word/document.xml", f"<w:document {NS}><w:body>{body}</w:body></w:document>")
         for part_name, xml in files.items():
             archive.writestr(part_name, xml.removeprefix("RAW:"))
     return str(path)
+
+
+BROKEN_RELS = (
+    '<Relationship Id="rId90" Type="http://schemas.microsoft.com/office/2007/relationships/hdphoto" Target="NULL"/>'
+    f'<Relationship Id="rId91" Type="{REL}/hyperlink" Target="https://example.com/edital" TargetMode="External"/>'
+)
 
 
 def _lines(text):
@@ -331,3 +338,49 @@ class TestDocxRoutes:
         path, _, word = os.environ["GOBLINTOOLS_REAL_DOCX"].partition("::")
         text = TextCleaner().remove_text_noise(TextExtractor().extract_from_file(path)).lower()
         assert (word or "especulo").lower() in text
+
+
+class TestDocxBrokenPackageFallback:
+    def test_relationship_to_missing_part_keeps_body_and_tables(self, tmp_path, caplog):
+        body = _p("PREGÃO ELETRÔNICO") + _tbl([[_p(c) for c in ITEM_ROWS[2][:2]]])
+        with caplog.at_level(logging.WARNING):
+            text = _extract(_ooxml(tmp_path, body, extra_rels=BROKEN_RELS))
+        assert _lines(text) == ["PREGÃO ELETRÔNICO", "001.036.412 | ESPECULO VAGINAL ESTERIL TAMANHO G"]
+        assert "fallback" in caplog.text.lower()
+
+    def test_fallback_matches_the_regular_reading(self, tmp_path):
+        body = _p("Corpo do edital") + _tbl([[_p("Item"), _p("Luva")]])
+        parts = {
+            "header": [_p("PREFEITURA MUNICIPAL")],
+            "footer": [_p("Rua Principal, 100")],
+            "footnotes": ['<w:footnote w:id="1"><w:p><w:r><w:t>Nota de rodapé</w:t></w:r></w:p></w:footnote>'],
+        }
+        regular = _extract(_ooxml(tmp_path, body, parts, name="regular.docx"))
+        broken = _extract(_ooxml(tmp_path, body, parts, name="quebrado.docx", extra_rels=BROKEN_RELS))
+        assert "PREFEITURA MUNICIPAL" in regular and "Nota de rodapé" in regular
+        assert broken == regular
+
+    def test_fallback_resolves_absolute_targets(self, tmp_path):
+        path = _ooxml(tmp_path, _p("Corpo"), {"header": [_p("CABEÇALHO")]}, extra_rels=BROKEN_RELS, absolute_targets=True)
+        assert _lines(_extract(path)) == ["Corpo", "CABEÇALHO"]
+
+    def test_zip_without_document_part_returns_empty_text_and_logs_error(self, tmp_path, caplog):
+        path = tmp_path / "sem_documento.docx"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("word/styles.xml", "<x/>")
+        with caplog.at_level(logging.ERROR):
+            assert _extract(str(path)) == ""
+        assert "sem_documento.docx" in caplog.text
+
+    def test_invalid_zip_returns_empty_text_and_logs_error(self, tmp_path, caplog):
+        path = tmp_path / "quebrado.docx"
+        path.write_bytes(b"PK\x03\x04 not really a docx")
+        with caplog.at_level(logging.ERROR):
+            assert _extract(str(path)) == ""
+        assert "quebrado.docx" in caplog.text
+
+    def test_unreadable_relationships_still_read_the_body(self, tmp_path, caplog):
+        with caplog.at_level(logging.WARNING):
+            text = _extract(_ooxml(tmp_path, _p("Corpo legível"), {"header": [_p("CABEÇALHO")]}, extra_rels="<quebrado"))
+        assert _lines(text) == ["Corpo legível"]
+        assert "fallback" in caplog.text.lower()

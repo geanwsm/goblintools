@@ -1,10 +1,12 @@
 import csv
 import logging
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import unicodedata
+import zipfile
 from collections import Counter
 from typing import Callable, Dict, List, Optional, Set, Tuple
 from pathlib import Path
@@ -571,6 +573,9 @@ _DOCX_SKIPPED_TAGS = frozenset({
     _W + "pPr", _W + "rPr", _W + "sdtPr", _W + "sdtEndPr", _W + "tblPr", _W + "tcPr", _W + "trPr",
 })
 _DOCX_BLOCK_WRAPPERS = frozenset({_W + "sdt", _W + "sdtContent", _W + "customXml"})
+_DOCX_RAW_DOCUMENT = "word/document.xml"
+_DOCX_RAW_RELS = "word/_rels/document.xml.rels"
+_DOCX_RAW_MAX_PART_BYTES = 64_000_000
 _DOCX_NOTE_SEPARATOR_TYPES = frozenset({"separator", "continuationSeparator", "continuationNotice"})
 
 
@@ -598,39 +603,31 @@ class _DocxTextWalker:
                         break
         return lines
 
-    def related_parts(self, document_part) -> List[str]:
+    def related_parts(self, parts_of_type: Callable[[str], List[Tuple[str, bytes]]]) -> List[str]:
         lines: List[str] = []
         seen: Set[str] = set()
         for reltype in (RT.HEADER, RT.FOOTER):
-            for part in self._parts(document_part, reltype):
-                root = self._parsed(part)
+            for part in parts_of_type(reltype):
+                root = self._parsed(*part)
                 text = "\n".join(self.blocks(root)) if root is not None else ""
                 if text and text not in seen:
                     seen.add(text)
                     lines.append(text)
         for reltype in (RT.FOOTNOTES, RT.ENDNOTES):
-            for part in self._parts(document_part, reltype):
-                root = self._parsed(part)
+            for part in parts_of_type(reltype):
+                root = self._parsed(*part)
                 for note in root if root is not None else ():
                     if note.get(_W + "type") not in _DOCX_NOTE_SEPARATOR_TYPES:
                         lines.extend(self.blocks(note))
         return lines
 
     @staticmethod
-    def _parsed(part):
+    def _parsed(partname: str, blob: bytes):
         try:
-            return parse_xml(part.blob)
+            return parse_xml(blob)
         except (XMLSyntaxError, ValueError) as e:
-            log_warning(logger, f"Skipping unreadable DOCX part {part.partname}: {e}")
+            log_warning(logger, f"Skipping unreadable DOCX part {partname}: {e}")
             return None
-
-    @staticmethod
-    def _parts(document_part, reltype: str):
-        return [
-            rel.target_part
-            for rel in document_part.rels.values()
-            if not rel.is_external and rel.reltype == reltype
-        ]
 
     def _paragraph(self, paragraph, depth: int) -> List[str]:
         parts: List[str] = []
@@ -688,6 +685,50 @@ class _DocxTextWalker:
                 yield child
             elif child.tag in _DOCX_BLOCK_WRAPPERS:
                 yield from self._unwrapped(child, tag)
+
+
+def _docx_related_parts(document_part) -> Callable[[str], List[Tuple[str, bytes]]]:
+    def parts_of_type(reltype: str) -> List[Tuple[str, bytes]]:
+        return [
+            (str(rel.target_part.partname), rel.target_part.blob)
+            for rel in document_part.rels.values()
+            if not rel.is_external and rel.reltype == reltype
+        ]
+    return parts_of_type
+
+
+class _DocxRawPackage:
+    def __init__(self, archive: zipfile.ZipFile) -> None:
+        self._archive = archive
+        self._names = set(archive.namelist())
+        self._rels: List[Tuple[str, str]] = []
+        if _DOCX_RAW_RELS in self._names:
+            try:
+                rels = parse_xml(self._read(_DOCX_RAW_RELS))
+            except (XMLSyntaxError, ValueError) as e:
+                log_warning(logger, f"Skipping unreadable DOCX relationships {_DOCX_RAW_RELS}: {e}")
+                rels = ()
+            for rel in rels:
+                if rel.get("TargetMode") == "External":
+                    continue
+                target = rel.get("Target") or ""
+                name = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("word", target))
+                self._rels.append((rel.get("Type") or "", name))
+
+    def body(self):
+        return parse_xml(self._read(_DOCX_RAW_DOCUMENT)).find(_W + "body")
+
+    def parts_of_type(self, reltype: str) -> List[Tuple[str, bytes]]:
+        return [
+            ("/" + name, self._read(name))
+            for type_, name in self._rels
+            if type_ == reltype and name in self._names
+        ]
+
+    def _read(self, name: str) -> bytes:
+        if self._archive.getinfo(name).file_size > _DOCX_RAW_MAX_PART_BYTES:
+            raise ValueError(f"DOCX part {name} exceeds {_DOCX_RAW_MAX_PART_BYTES} bytes")
+        return self._archive.read(name)
 
 
 class TextExtractor(ThreadLocalStateMixin):
@@ -1589,20 +1630,42 @@ class TextExtractor(ThreadLocalStateMixin):
 
     def _extract_docx(self, file_path: str) -> str:
         """Extract text from DOCX files."""
+        walker = _DocxTextWalker()
         try:
             document = docx.Document(file_path)
-            walker = _DocxTextWalker()
-            lines = walker.blocks(document.element.body)
-            lines.extend(walker.related_parts(document.part))
-            if walker.truncated:
-                log_warning(
-                    logger,
-                    f"DOCX nesting deeper than {_DOCX_MAX_NESTING_DEPTH} levels skipped in {file_path}",
-                )
-            return "\n".join(lines)
         except Exception as e:
-            logger.error(f"Error processing DOCX file {file_path}: {e}")
-            return ""
+            lines = self._extract_docx_raw(file_path, walker, e)
+            if lines is None:
+                return ""
+        else:
+            try:
+                lines = walker.blocks(document.element.body)
+                lines.extend(walker.related_parts(_docx_related_parts(document.part)))
+            except Exception as e:
+                logger.error(f"Error processing DOCX file {file_path}: {e}")
+                return ""
+        if walker.truncated:
+            log_warning(
+                logger,
+                f"DOCX nesting deeper than {_DOCX_MAX_NESTING_DEPTH} levels skipped in {file_path}",
+            )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _extract_docx_raw(file_path: str, walker: "_DocxTextWalker", open_error: Exception) -> Optional[List[str]]:
+        try:
+            with zipfile.ZipFile(file_path) as archive:
+                package = _DocxRawPackage(archive)
+                body = package.body()
+                if body is None:
+                    raise ValueError("word/document.xml has no w:body")
+                lines = walker.blocks(body)
+                lines.extend(walker.related_parts(package.parts_of_type))
+        except Exception as e:
+            logger.error(f"Error processing DOCX file {file_path}: {open_error}; fallback read failed: {e}")
+            return None
+        log_warning(logger, f"python-docx could not open {file_path} ({open_error}); used fallback read of word/document.xml")
+        return lines
 
     def _extract_txt(self, file_path: str) -> str:
         """Extract text from plain text files."""
