@@ -31,6 +31,7 @@ from goblintools.thread_state import ThreadLocalAttribute, ThreadLocalStateMixin
 from goblintools.config import GoblinConfig, OCRConfig
 from goblintools.log_policy import _set_suppress_warnings, log_warning
 from goblintools.file_handling import FileValidator
+from goblintools.office_coverage import OFFICE_COVERAGE_WARN_THRESHOLD, text_coverage
 from goblintools.ptbr_words import dict_hit_rate, is_probably_portuguese
 from goblintools.extraction_report import (
     CLEAN,
@@ -46,6 +47,8 @@ from goblintools.table_extractor import (
 )
 
 logger = logging.getLogger(__name__)
+
+_OFFICE_COVERAGE_EXTENSIONS = frozenset({".docx", ".doc", ".pptx", ".odt"})
 
 
 def _has_meaningful_text(text: str) -> bool:
@@ -708,6 +711,8 @@ class TextExtractor(ThreadLocalStateMixin):
 
         try:
             extracted_text = parser(file_path)
+            if file_extension in _OFFICE_COVERAGE_EXTENSIONS:
+                self._record_office_coverage(file_path, str(extracted_text or ""))
             if not extracted_text or not _has_meaningful_text(str(extracted_text)):
                 return ""
             path_for_tag = display_path if display_path is not None else file_path
@@ -716,6 +721,22 @@ class TextExtractor(ThreadLocalStateMixin):
         except Exception as e:
             logger.error(f"Error extracting text from {file_path}: {e}")
             return ""
+
+    def _record_office_coverage(self, file_path: str, extracted_text: str) -> None:
+        try:
+            coverage = text_coverage(file_path, extracted_text)
+        except Exception as e:
+            log_warning(logger, f"Could not compute text coverage for {file_path}: {e}")
+            return
+        if coverage is None:
+            return
+        self.last_extraction_report = ExtractionReport(path=file_path, text_coverage=coverage)
+        if coverage < OFFICE_COVERAGE_WARN_THRESHOLD:
+            log_warning(
+                logger,
+                f"Low text coverage {coverage:.0%} (below {OFFICE_COVERAGE_WARN_THRESHOLD:.0%}) in {file_path}: "
+                "part of the document text may have been lost",
+            )
 
     def extract_from_folder(self, folder_path: str) -> str:
         """
