@@ -1538,3 +1538,133 @@ def test_whole_document_ocr_logs_re_read_end_to_end_with_total_pages(monkeypatch
         assert "OCR recovered" not in caplog.text
     finally:
         os.unlink(path)
+
+
+class _FakePlumberPage:
+    def __init__(self, text=None, error=None):
+        self.text = text
+        self.error = error
+        self.closed = 0
+
+    def extract_text(self):
+        if self.error:
+            raise self.error
+        return self.text
+
+    def close(self):
+        self.closed += 1
+
+
+class _FakePlumberPdf:
+    def __init__(self, pages):
+        self.pages = pages
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_pdfplumber_page_text_closes_every_page_it_read():
+    pages = [_FakePlumberPage("zero"), _FakePlumberPage("um"), _FakePlumberPage("dois")]
+    with patch("pdfplumber.open", return_value=_FakePlumberPdf(pages)):
+        result = TextExtractor()._pdfplumber_page_text("fake.pdf", [0, 2, 7, -1])
+    assert result == {0: "zero", 2: "dois"}
+    assert [p.closed for p in pages] == [1, 0, 1]
+
+
+def test_pdfplumber_page_text_closes_page_when_extract_text_raises():
+    pages = [_FakePlumberPage(error=RuntimeError("boom")), _FakePlumberPage("um")]
+    with patch("pdfplumber.open", return_value=_FakePlumberPdf(pages)):
+        result = TextExtractor()._pdfplumber_page_text("fake.pdf", [0, 1])
+    assert result == {1: "um"}
+    assert [p.closed for p in pages] == [1, 1]
+
+
+class _FakeLimitPage:
+    def __init__(self, error):
+        self.error = error
+        self.calls = []
+
+    def extract_text(self, *args, **kwargs):
+        self.calls.append(kwargs.get("extraction_mode"))
+        raise self.error
+
+
+def test_pypdf_try_extract_text_propagates_limit_reached_after_one_call():
+    from pypdf.errors import LimitReachedError
+
+    page = _FakeLimitPage(LimitReachedError("token limit"))
+    with pytest.raises(LimitReachedError):
+        TextExtractor()._pypdf_try_extract_text(page)
+    assert page.calls == ["plain"]
+
+
+def test_pypdf_try_extract_text_keeps_trying_other_modes_for_other_errors():
+    page = _FakeLimitPage(ValueError("boom"))
+    with pytest.raises(ValueError):
+        TextExtractor()._pypdf_try_extract_text(page)
+    assert page.calls == ["plain", "layout", None]
+
+
+class _FakeReader:
+    def __init__(self, pages):
+        self.pages = pages
+
+
+def _extract_pdf_with_failing_pages(errors, caplog):
+    pages = [_FakeLimitPage(error) for error in errors]
+    extractor = TextExtractor()
+    with patch("goblintools.parser.PdfReader", return_value=_FakeReader(pages)), \
+            patch.object(extractor, "_resave_pdf", side_effect=RuntimeError("resave")) as resave, \
+            caplog.at_level(logging.INFO, logger="goblintools.parser"):
+        extractor._extract_pdf("edital.pdf")
+    return resave
+
+
+def test_extract_pdf_skips_resave_when_every_failed_page_hit_the_token_limit(caplog):
+    from pypdf.errors import LimitReachedError
+
+    resave = _extract_pdf_with_failing_pages(
+        [LimitReachedError("a"), LimitReachedError("b")], caplog
+    )
+    resave.assert_not_called()
+    assert "PyPDF resave skipped for edital.pdf: 2 page(s) hit a pypdf limit (LimitReachedError)" in caplog.text
+
+
+def test_extract_pdf_resaves_when_a_failed_page_failed_for_another_reason(caplog):
+    from pypdf.errors import LimitReachedError
+
+    resave = _extract_pdf_with_failing_pages(
+        [LimitReachedError("a"), ValueError("b")], caplog
+    )
+    resave.assert_called_once()
+    assert "PyPDF resave skipped" not in caplog.text
+
+
+def test_extract_pdf_does_not_reuse_limit_failures_from_a_previous_file(caplog):
+    from pypdf.errors import LimitReachedError
+
+    extractor = TextExtractor()
+    first = _FakeReader([_FakeLimitPage(LimitReachedError("a"))])
+    second = _FakeReader([_FakeLimitPage(ValueError("b"))])
+    with patch("goblintools.parser.PdfReader", side_effect=[first, second]), \
+            patch.object(extractor, "_resave_pdf", side_effect=RuntimeError("resave")) as resave, \
+            caplog.at_level(logging.INFO, logger="goblintools.parser"):
+        extractor._extract_pdf("first.pdf")
+        resave.assert_not_called()
+        extractor._extract_pdf("second.pdf")
+    resave.assert_called_once()
+
+
+class _PlumberPageWithoutClose:
+    def extract_text(self):
+        return "texto"
+
+
+def test_pdfplumber_page_text_reads_pages_without_close_method():
+    pdf = _FakePlumberPdf([_PlumberPageWithoutClose(), _PlumberPageWithoutClose()])
+    with patch("pdfplumber.open", return_value=pdf):
+        out = TextExtractor()._pdfplumber_page_text("x.pdf", [0, 1])
+    assert out == {0: "texto", 1: "texto"}

@@ -734,6 +734,15 @@ The PDF's font maps character codes to custom glyph names with no working `/ToUn
 
 ---
 
+## Release highlights (0.17.1)
+
+Lower peak memory and less repeated parsing on PDFs with broken text layers or oversized content streams. Measured on six real bidding packages (OCR stubbed, same container image as production), with byte-identical extracted text on all six: the worst package went from 4,917 MB to 259 MB peak, three packages extracted concurrently went from 5,902 MB to 1,331 MB, and the total time of the six went from about 19 to 9 minutes.
+
+- **pdfplumber pages closed in the broken-text-layer recovery**: the recovery that tries pdfplumber before OCR kept every parsed page cached until the file closed, so memory grew with the page count (a 923-page notice with 443 broken pages used 3.4 GB in this step alone). Each page is now closed after its text is read; the recovered text is unchanged.
+- **No repeated parsing after a pypdf limit**: a page whose content stream exceeds a pypdf limit (`LimitReachedError`, e.g. CAD drawings with tens of MB of operators) was parsed again in layout mode and with the legacy API, and once more on a resaved copy, before falling back to OCR. The first `LimitReachedError` now ends pypdf's attempts on that page, and the resaved-copy retry is skipped when every failed page hit such a limit (`PyPDF resave skipped for <file>: N page(s) hit a pypdf limit (LimitReachedError)`). Those pages still go to the OCR fallback, so the output is the same.
+- **Memory measurement script**: `scripts/measure_memory.py` measures peak RSS, time, allocation sites and the text hash per file (each in a fresh subprocess, OCR stubbed), plus a concurrent mode that reproduces several extractions in one process.
+- **Peak-memory regression test**: the suite checks that pdfplumber recovery memory does not grow with the page count.
+
 ## Release highlights (0.17.0)
 
 Office documents no longer lose text silently. Measured on a sample of 310 real bidding packages (581 Office files) against 0.16.1: DOCX word coverage went from 88.1% to 99.95% (table words from 34% to 99.99%), files below 95% coverage from 275 to 0, and empty extractions from 9 to 1 (a Word lock file); `.doc` coverage went from 73% to 100% and ODT from 98.6% to 100%, with no file losing words.
