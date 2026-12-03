@@ -19,6 +19,7 @@ from dbfread import DBF
 from pptx import Presentation
 from pptx.shapes.group import GroupShape
 from pypdf import PdfReader, PdfWriter
+from pypdf.errors import LimitReachedError
 from pypdf.generic import IndirectObject
 
 from goblintools.pypdf_workarounds import apply_pypdf_extraction_workarounds, with_relaxed_pypdf_limits
@@ -837,6 +838,7 @@ class TextExtractor(ThreadLocalStateMixin):
 
     last_extraction_report = ThreadLocalAttribute(lambda: None)
     last_extraction_reports = ThreadLocalAttribute(dict)
+    _pypdf_limit_failures = ThreadLocalAttribute(set)
 
     def __init__(
         self,
@@ -1089,6 +1091,8 @@ class TextExtractor(ThreadLocalStateMixin):
                     return t
             except TypeError:
                 break
+            except LimitReachedError:
+                raise
             except Exception as e:
                 last_error = e
                 continue
@@ -1121,11 +1125,14 @@ class TextExtractor(ThreadLocalStateMixin):
         texts: List[str] = []
         failed: Set[int] = set()
         has_images = False
+        self._pypdf_limit_failures = set()
         for i, page in enumerate(reader.pages):
             try:
                 text = self._pypdf_try_extract_text(page)
                 texts.append(text or "")
             except Exception as e:
+                if isinstance(e, LimitReachedError):
+                    self._pypdf_limit_failures.add(i)
                 log_warning(logger, f"Error reading page {i} of {pdf_path}: {e}")
                 texts.append("")
                 failed.add(i)
@@ -1155,12 +1162,17 @@ class TextExtractor(ThreadLocalStateMixin):
                 for idx in indices:
                     if idx < 0 or idx >= len(pdf.pages):
                         continue
+                    page = pdf.pages[idx]
                     try:
-                        out[idx] = pdf.pages[idx].extract_text() or ""
+                        out[idx] = page.extract_text() or ""
                     except Exception as e:
                         log_warning(
                             logger, f"pdfplumber failed on page {idx} of {pdf_path}: {e}"
                         )
+                    finally:
+                        close = getattr(page, "close", None)
+                        if close is not None:
+                            close()
         except Exception as e:
             log_warning(logger, f"pdfplumber failed to open {pdf_path}: {e}")
         return out
@@ -1491,7 +1503,14 @@ class TextExtractor(ThreadLocalStateMixin):
                 temp_file = self._resave_pdf(file_path)
                 page_texts, failed, has_images = run_pypdf(temp_file)
             else:
-                if failed:
+                limit_failures = set(self._pypdf_limit_failures)
+                if failed and not failed - limit_failures:
+                    logger.info(
+                        "PyPDF resave skipped for %s: %d page(s) hit a pypdf limit (LimitReachedError)",
+                        file_path,
+                        len(failed),
+                    )
+                elif failed:
                     try:
                         temp_file = self._resave_pdf(file_path)
                         alt_texts, _alt_failed, alt_img = run_pypdf(temp_file)
