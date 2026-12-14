@@ -272,6 +272,28 @@ text = extractor.extract_from_file("atestado.png")
 
 Textract calls are retried only on transient errors (throttling, 5xx); definitive errors (e.g. `AccessDeniedException`) are logged with their error code and the page is skipped. Pages above the 10 MB synchronous limit are re-encoded (lower JPEG quality, then smaller scale) before being sent. Credentials are never logged.
 
+#### Self-hosted OCR endpoint (Textract-compatible)
+
+A second OCR backend that speaks the `DetectDocumentText` protocol (for example the `ocr-api` service) can take part of the traffic, with Textract as the fallback:
+
+```python
+extractor = TextExtractor(
+    ocr_handler=True, use_aws=True, use_default_aws_credentials=True,
+    ocr_endpoint_url="http://ocr-api.internal:8080",
+    ocr_traffic_percent=5,       # share of documents sent to the endpoint
+    ocr_timeout_s=10.0,          # read timeout per page (connect timeout: 2 s)
+    ocr_min_confidence=96.0,     # pages below this mean line confidence go to Textract
+)
+```
+
+- **Routing is per document**: `sha256(pdf path) % 100 < ocr_traffic_percent`, so a whole document goes to the same backend and the choice is deterministic. Standalone images are routed by the hash of their pixels. With `ocr_endpoint_url` unset (the default) or `ocr_traffic_percent=0`, nothing changes.
+- **One attempt per page** on the endpoint (no retries). The page goes to Textract, through the same retry path as any Textract page, when the endpoint returns a 5xx, a throttling error (`ThrottlingException`, `ProvisionedThroughputExceededException`), times out or cannot be reached, or when the page's mean line confidence (weighted by characters) is below `ocr_min_confidence`. Empty pages are accepted as they are.
+- **Invalid input is not retried on Textract**: `InvalidParameterException`, `BadDocumentException`, `UnsupportedDocumentException` and `DocumentTooLargeException` from the endpoint put the page in `failed_pages` as `rejected:<code>`.
+- **Circuit breaker per process and endpoint**: after `ocr_breaker_failures` failures (default 5) within `ocr_breaker_window_s` (60 s), every page goes straight to Textract for `ocr_breaker_open_s` (120 s); then a single probe call decides whether to close it again.
+- **Counters**: `extractor.ocr_handler.ocr_backend_stats()` returns pages per backend (`pages_ocr_api`, `pages_textract`), fallbacks by reason (`fallback_low_confidence`, `fallback_server_error`, `fallback_throttled`, `fallback_timeout`, `fallback_connection`, `fallback_breaker_open`, `fallback_error`), `ocr_api_rejected` and `breaker_opens`. Each routed PDF also logs its per-document counts, never page content.
+- The endpoint client signs requests with the same credentials as Textract (boto3 requires them); the endpoint may ignore the signature.
+- **Shadow mode** (`ocr_shadow_rate`, a fraction from 0 to 1, default 0): a sample of the pages served by Textract (not the ones routed to the endpoint) is also sent to the endpoint in the background, only to measure. It never delays the real extraction: a bounded queue (`ocr_shadow_queue_size`, 50) and `ocr_shadow_threads` (2) background threads; a full queue drops the sample (`shadow_dropped`); one attempt, no retry, no fallback. Each sample compares the two texts with a light check (CNPJ/CPF with check digit, R$ amounts, dates and quantities present in one text and missing in the other, token F1, endpoint latency, and how many pages would fall below `ocr_min_confidence`). Aggregated counters and histograms (`shadow_*`) are in `ocr_backend_stats()` and logged every 50 samples as `OCR shadow: key=value ...`, never the text.
+
 ### Configuration Management
 
 ```python
@@ -733,6 +755,16 @@ The PDF's font maps character codes to custom glyph names with no working `/ToUn
 - **Out of scope**: Real-time streaming, document conversion to other formats, indexing/search, web scraping. OCR requires Tesseract (local) or AWS credentials (cloud). Table extraction from pure scans (Textract TABLES / img2table) is not included yet. Acting on `last_extraction_report` (e.g. writing `null` instead of a wrong value) is the consumer's responsibility.
 
 ---
+
+## Release highlights (0.18.0)
+
+A second OCR backend that speaks the Textract `DetectDocumentText` protocol (the self-hosted `ocr-api` service) can now serve part of the OCR traffic, with Textract as the fallback. Nothing changes unless `ocr_endpoint_url` is set. See *Self-hosted OCR endpoint (Textract-compatible)* under OCR-Enabled Extraction.
+
+- **Per-document routing**: `ocr_traffic_percent` sends a deterministic share of documents (by hash of the PDF path) to the endpoint, so a whole document uses the same backend.
+- **Per-page fallback to Textract** on endpoint 5xx, throttling, timeout or connection errors, and when the page's mean line confidence is below `ocr_min_confidence` (default 96, the hybrid rule validated on a 348-page golden set: about 5% of pages go to Textract and entity recall matches Textract's). Invalid input from the endpoint is not retried on Textract and goes to `failed_pages`.
+- **Circuit breaker per process and endpoint**: after repeated failures every page goes straight to Textract for a while, then a single probe decides whether to close it.
+- **Shadow mode** (`ocr_shadow_rate`): a sample of Textract pages is also sent to the endpoint in the background to compare entities, token F1, latency and confidence, never delaying the real extraction and never logging page text.
+- **Counters**: `ocr_backend_stats()` reports pages per backend, fallbacks by reason, rejections, breaker openings and shadow metrics.
 
 ## Release highlights (0.17.1)
 

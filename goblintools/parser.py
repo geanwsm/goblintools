@@ -1,3 +1,4 @@
+import dataclasses
 import codecs
 import csv
 import datetime
@@ -854,6 +855,11 @@ class TextExtractor(ThreadLocalStateMixin):
         aws_session_token=None,
         use_default_aws_credentials: bool = False,
         ocr_images: bool = False,
+        ocr_endpoint_url: Optional[str] = None,
+        ocr_traffic_percent: int = 0,
+        ocr_timeout_s: Optional[float] = None,
+        ocr_min_confidence: Optional[float] = None,
+        ocr_shadow_rate: float = 0.0,
     ):
         """
         Initialize the text extractor.
@@ -892,6 +898,18 @@ class TextExtractor(ThreadLocalStateMixin):
                 aws_session_token=aws_session_token,
                 use_default_aws_credentials=use_default_aws_credentials,
             )
+
+        if ocr_endpoint_url:
+            overrides = {
+                "ocr_endpoint_url": ocr_endpoint_url,
+                "ocr_traffic_percent": ocr_traffic_percent,
+                "ocr_shadow_rate": ocr_shadow_rate,
+            }
+            if ocr_timeout_s is not None:
+                overrides["ocr_timeout_s"] = ocr_timeout_s
+            if ocr_min_confidence is not None:
+                overrides["ocr_min_confidence"] = ocr_min_confidence
+            self.config.ocr = dataclasses.replace(self.config.ocr, **overrides)
 
         if suppress_warnings is not None:
             _set_suppress_warnings(suppress_warnings)

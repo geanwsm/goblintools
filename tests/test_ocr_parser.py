@@ -214,7 +214,7 @@ def _page_image():
 def _aws_processor(**config_overrides):
     config = OCRConfig(use_aws=True, use_default_aws_credentials=True, **config_overrides)
     processor = OCRProcessor(config)
-    processor._process_page_aws_with_reason = MagicMock(side_effect=lambda image: ("pagina", ""))
+    processor._process_page_aws_with_reason = MagicMock(side_effect=lambda image, *args: ("pagina", ""))
     return processor
 
 
@@ -254,7 +254,7 @@ def test_pdf_ocr_has_no_page_cap_by_default(monkeypatch):
     monkeypatch.setattr(ocr_module, "convert_from_path", lambda path, **kw: calls.append(kw) or [_page_image()])
     monkeypatch.setattr(ocr_module, "_pdf_page_count", lambda path: 150)
     processor = _aws_processor()
-    processor._process_page_aws_with_reason = lambda image: ("pagina", "")
+    processor._process_page_aws_with_reason = lambda image, *args: ("pagina", "")
 
     assert len(processor.extract_text_from_pdf_by_pages("scan.pdf")) == 150
     assert len(calls) == 150
@@ -337,7 +337,7 @@ def test_pdf_ocr_memory_peak_stays_low_for_a_50_page_scan(monkeypatch):
     monkeypatch.setattr(ocr_module, "_pdf_page_count", lambda path: 50)
     processor = _aws_processor()
     # A MagicMock would keep every page in call_args_list; use a plain function.
-    processor._process_page_aws_with_reason = lambda image: ("pagina", "")
+    processor._process_page_aws_with_reason = lambda image, *args: ("pagina", "")
 
     tracemalloc.start()
     try:
