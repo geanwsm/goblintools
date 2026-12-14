@@ -22,6 +22,13 @@ class OCRConfig:
     pdf_ocr_dpi: int = 200
     max_ocr_pages: Optional[int] = None
     textract_max_wait_s: float = 30.0
+    ocr_endpoint_url: Optional[str] = None
+    ocr_timeout_s: float = 10.0
+    ocr_traffic_percent: int = 0
+    ocr_min_confidence: float = 96.0
+    ocr_breaker_failures: int = 5
+    ocr_breaker_window_s: float = 60.0
+    ocr_breaker_open_s: float = 120.0
 
 @dataclass
 class ArchiveLimits:

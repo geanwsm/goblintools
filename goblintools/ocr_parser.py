@@ -1,17 +1,27 @@
+import hashlib
 import os
 import logging
+import threading
+from collections import Counter
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import boto3
 import numpy as np
 from botocore.config import Config as BotoConfig
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    ClientError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 from io import BytesIO
 from pathlib import Path
 from pdf2image import convert_from_path
 from PIL import Image
 from pypdf import PdfReader
 import multiprocessing
+from goblintools.circuit_breaker import breaker_for
 from goblintools.config import OCRConfig
 from goblintools.retry import retry_with_backoff, retry_until_deadline
 from goblintools.log_policy import log_warning
@@ -41,6 +51,48 @@ _OCR_FAILURE_REJECTED = "rejected"
 _OCR_FAILURE_TOO_LARGE = "too_large"
 _OCR_FAILURE_RASTERIZE = "rasterize"
 _OCR_FAILURE_ERROR = "error"
+
+_OCR_API_REJECTED_CODES = frozenset({
+    "InvalidParameterException",
+    "BadDocumentException",
+    "UnsupportedDocumentException",
+    "DocumentTooLargeException",
+})
+_OCR_API_THROTTLED_CODES = frozenset({
+    "ThrottlingException",
+    "ProvisionedThroughputExceededException",
+})
+_OCR_API_CONNECT_TIMEOUT_S = 2
+
+STAT_PAGES_OCR_API = "pages_ocr_api"
+STAT_PAGES_TEXTRACT = "pages_textract"
+STAT_OCR_API_REJECTED = "ocr_api_rejected"
+STAT_FALLBACK_PREFIX = "fallback_"
+FALLBACK_LOW_CONFIDENCE = "low_confidence"
+FALLBACK_BREAKER_OPEN = "breaker_open"
+FALLBACK_THROTTLED = "throttled"
+FALLBACK_SERVER_ERROR = "server_error"
+FALLBACK_TIMEOUT = "timeout"
+FALLBACK_CONNECTION = "connection"
+FALLBACK_ERROR = "error"
+
+
+def _route_bucket(identifier: str) -> int:
+    return int(hashlib.sha256(identifier.encode("utf-8")).hexdigest(), 16) % 100
+
+
+def _line_blocks(response) -> List[dict]:
+    return [
+        item for item in response.get('Blocks', [])
+        if item.get('BlockType') == 'LINE' and item.get('Text')
+    ]
+
+
+def _mean_confidence(lines: List[dict]) -> Optional[float]:
+    chars = sum(len(item['Text']) for item in lines)
+    if not chars:
+        return None
+    return sum(float(item.get('Confidence', 0.0)) * len(item['Text']) for item in lines) / chars
 
 
 @with_relaxed_pypdf_limits
@@ -101,6 +153,10 @@ class OCRProcessor(ThreadLocalStateMixin):
     def __init__(self, config: OCRConfig):
         self.config = config
         self._textract_client = None
+        self._ocr_api_client = None
+        self._stats: Counter = Counter()
+        self._stats_lock = threading.Lock()
+        self._breaker = self._build_breaker()
         has_keys = bool(config.aws_access_key and config.aws_secret_key)
         # Fall back to local OCR when use_aws=True but no credential source was chosen
         if config.use_aws and not has_keys and not config.use_default_aws_credentials:
@@ -114,6 +170,27 @@ class OCRProcessor(ThreadLocalStateMixin):
             self._use_aws_effective = False
         else:
             self._use_aws_effective = config.use_aws
+
+    def _build_breaker(self):
+        if not self.config.ocr_endpoint_url:
+            return None
+        return breaker_for(
+            self.config.ocr_endpoint_url,
+            self.config.ocr_breaker_failures,
+            self.config.ocr_breaker_window_s,
+            self.config.ocr_breaker_open_s,
+        )
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state.pop("_stats_lock", None)
+        state.pop("_breaker", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._stats_lock = threading.Lock()
+        self._breaker = self._build_breaker()
 
     def _local_ocr_available(self) -> bool:
         """True when Tesseract OCR can run; warns once per processor otherwise."""
@@ -141,13 +218,7 @@ class OCRProcessor(ThreadLocalStateMixin):
         win; otherwise boto3 resolves credentials through its default chain.
         """
         if self._textract_client is None and self._use_aws_effective:
-            kwargs = {'region_name': self.config.aws_region}
-            if self.config.aws_access_key and self.config.aws_secret_key:
-                kwargs.update(
-                    aws_access_key_id=self.config.aws_access_key,
-                    aws_secret_access_key=self.config.aws_secret_key,
-                    aws_session_token=self.config.aws_session_token,
-                )
+            kwargs = self._client_kwargs()
             kwargs['config'] = BotoConfig(
                 retries={'mode': 'adaptive', 'total_max_attempts': 1},
                 connect_timeout=10,
@@ -161,10 +232,95 @@ class OCRProcessor(ThreadLocalStateMixin):
                 raise
         return self._textract_client
 
+    def _client_kwargs(self) -> dict:
+        kwargs = {'region_name': self.config.aws_region}
+        if self.config.aws_access_key and self.config.aws_secret_key:
+            kwargs.update(
+                aws_access_key_id=self.config.aws_access_key,
+                aws_secret_access_key=self.config.aws_secret_key,
+                aws_session_token=self.config.aws_session_token,
+            )
+        return kwargs
+
+    @property
+    def ocr_api_client(self):
+        if self._ocr_api_client is None and self.config.ocr_endpoint_url:
+            kwargs = self._client_kwargs()
+            kwargs['endpoint_url'] = self.config.ocr_endpoint_url
+            kwargs['config'] = BotoConfig(
+                retries={'total_max_attempts': 1},
+                connect_timeout=_OCR_API_CONNECT_TIMEOUT_S,
+                read_timeout=self.config.ocr_timeout_s,
+            )
+            try:
+                self._ocr_api_client = boto3.client('textract', **kwargs)
+            except Exception as e:
+                logger.error(f"Failed to initialize the OCR API client: {type(e).__name__}")
+                raise
+        return self._ocr_api_client
+
+    def routes_to_ocr_api(self, identifier: str) -> bool:
+        percent = self.config.ocr_traffic_percent
+        if not self.config.ocr_endpoint_url or percent <= 0 or not self._use_aws_effective:
+            return False
+        return _route_bucket(identifier) < percent
+
+    def _count(self, key: str, amount: int = 1) -> None:
+        with self._stats_lock:
+            self._stats[key] += amount
+
+    def ocr_backend_stats(self) -> Dict[str, int]:
+        with self._stats_lock:
+            stats = dict(self._stats)
+        if self._breaker is not None:
+            stats["breaker_opens"] = self._breaker.opens
+        return stats
+
+    def _fallback(self, reason: str) -> None:
+        self._count(STAT_FALLBACK_PREFIX + reason)
+
+    def _try_ocr_api(self, img_bytes: bytes) -> Optional[Tuple[str, str]]:
+        if not self._breaker.allow():
+            self._fallback(FALLBACK_BREAKER_OPEN)
+            return None
+        try:
+            response = self.ocr_api_client.detect_document_text(Document={'Bytes': img_bytes})
+        except ClientError as e:
+            code = e.response.get('Error', {}).get('Code', '')
+            if code in _OCR_API_REJECTED_CODES:
+                self._breaker.record_success()
+                self._count(STAT_OCR_API_REJECTED)
+                log_warning(logger, f"OCR API rejected the page ({code}).")
+                return "", f"{_OCR_FAILURE_REJECTED}:{code}"
+            self._breaker.record_failure()
+            self._fallback(FALLBACK_THROTTLED if code in _OCR_API_THROTTLED_CODES else FALLBACK_SERVER_ERROR)
+            return None
+        except (ReadTimeoutError, ConnectTimeoutError):
+            self._breaker.record_failure()
+            self._fallback(FALLBACK_TIMEOUT)
+            return None
+        except (EndpointConnectionError, ConnectionClosedError):
+            self._breaker.record_failure()
+            self._fallback(FALLBACK_CONNECTION)
+            return None
+        except Exception as e:
+            logger.error(f"Error during OCR API processing: {type(e).__name__}")
+            self._breaker.record_failure()
+            self._fallback(FALLBACK_ERROR)
+            return None
+        self._breaker.record_success()
+        lines = _line_blocks(response)
+        confidence = _mean_confidence(lines)
+        if confidence is not None and confidence < self.config.ocr_min_confidence:
+            self._fallback(FALLBACK_LOW_CONFIDENCE)
+            return None
+        self._count(STAT_PAGES_OCR_API)
+        return '\n'.join(item['Text'] for item in lines), ""
+
     def _process_page_aws(self, image):
         return self._process_page_aws_with_reason(image)[0]
 
-    def _process_page_aws_with_reason(self, image) -> Tuple[str, str]:
+    def _process_page_aws_with_reason(self, image, use_ocr_api: bool = False) -> Tuple[str, str]:
         img_bytes = _encode_for_textract(image)
         if img_bytes is None:
             log_warning(
@@ -172,6 +328,11 @@ class OCRProcessor(ThreadLocalStateMixin):
                 "Page image exceeds the Textract synchronous limit even after downscaling; page skipped.",
             )
             return "", _OCR_FAILURE_TOO_LARGE
+        if use_ocr_api:
+            outcome = self._try_ocr_api(img_bytes)
+            if outcome is not None:
+                return outcome
+        self._count(STAT_PAGES_TEXTRACT)
         try:
             return self._textract_detect(img_bytes), ""
         except TextractTransientError as e:
@@ -212,7 +373,9 @@ class OCRProcessor(ThreadLocalStateMixin):
         self.last_failed_pages = {}
         try:
             if self._use_aws_effective:
-                text, reason = self._process_page_aws_with_reason(np.asarray(image))
+                pixels = np.asarray(image)
+                use_ocr_api = self.routes_to_ocr_api(hashlib.sha256(pixels.tobytes()).hexdigest())
+                text, reason = self._process_page_aws_with_reason(pixels, use_ocr_api)
                 if reason:
                     self.last_failed_pages[0] = reason
                 return (text or "").strip()
@@ -291,12 +454,18 @@ class OCRProcessor(ThreadLocalStateMixin):
         """Extract text from PDF returning a list of pages"""
         self.last_failed_pages = {}
         if self._use_aws_effective:
+            use_ocr_api = self.routes_to_ocr_api(str(pdf_path))
+            before = self.ocr_backend_stats() if use_ocr_api else None
             pages: List[str] = []
             for index, image in self._iter_page_images(pdf_path):
-                text, reason = self._process_page_aws_with_reason(np.array(image))
+                text, reason = self._process_page_aws_with_reason(np.array(image), use_ocr_api)
                 if reason:
                     self.last_failed_pages[index] = reason
                 pages.append(text or "")
+            if before is not None:
+                after = self.ocr_backend_stats()
+                delta = {k: v - before.get(k, 0) for k, v in after.items() if v - before.get(k, 0)}
+                logger.info("OCR backends for document: %s", " ".join(f"{k}={v}" for k, v in sorted(delta.items())))
             return pages
 
         if not self._local_ocr_available():
@@ -329,6 +498,7 @@ class OCRProcessor(ThreadLocalStateMixin):
         self.last_failed_pages = {}
         if not self._use_aws_effective and not self._local_ocr_available():
             return out
+        use_ocr_api = self.routes_to_ocr_api(str(pdf_path))
         for idx in page_indices:
             if idx < 0:
                 continue
@@ -348,7 +518,7 @@ class OCRProcessor(ThreadLocalStateMixin):
                 continue
             image = images[0]
             if self._use_aws_effective:
-                text, reason = self._process_page_aws_with_reason(np.array(image))
+                text, reason = self._process_page_aws_with_reason(np.array(image), use_ocr_api)
                 if reason:
                     self.last_failed_pages[idx] = reason
             else:
