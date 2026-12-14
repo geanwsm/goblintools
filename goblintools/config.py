@@ -29,6 +29,9 @@ class OCRConfig:
     ocr_breaker_failures: int = 5
     ocr_breaker_window_s: float = 60.0
     ocr_breaker_open_s: float = 120.0
+    ocr_shadow_rate: float = 0.0
+    ocr_shadow_queue_size: int = 50
+    ocr_shadow_threads: int = 2
 
 @dataclass
 class ArchiveLimits:

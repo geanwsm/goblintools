@@ -23,6 +23,7 @@ from pypdf import PdfReader
 import multiprocessing
 from goblintools.circuit_breaker import breaker_for
 from goblintools.config import OCRConfig
+from goblintools.ocr_shadow import ShadowSampler
 from goblintools.retry import retry_with_backoff, retry_until_deadline
 from goblintools.log_policy import log_warning
 from goblintools.pypdf_workarounds import with_relaxed_pypdf_limits
@@ -157,6 +158,7 @@ class OCRProcessor(ThreadLocalStateMixin):
         self._stats: Counter = Counter()
         self._stats_lock = threading.Lock()
         self._breaker = self._build_breaker()
+        self._shadow = self._build_shadow()
         has_keys = bool(config.aws_access_key and config.aws_secret_key)
         # Fall back to local OCR when use_aws=True but no credential source was chosen
         if config.use_aws and not has_keys and not config.use_default_aws_credentials:
@@ -181,16 +183,29 @@ class OCRProcessor(ThreadLocalStateMixin):
             self.config.ocr_breaker_open_s,
         )
 
+    def _build_shadow(self):
+        if not self.config.ocr_endpoint_url or self.config.ocr_shadow_rate <= 0:
+            return None
+        return ShadowSampler(
+            lambda: self.ocr_api_client,
+            rate=self.config.ocr_shadow_rate,
+            min_confidence=self.config.ocr_min_confidence,
+            queue_size=self.config.ocr_shadow_queue_size,
+            threads=self.config.ocr_shadow_threads,
+        )
+
     def __getstate__(self):
         state = super().__getstate__()
         state.pop("_stats_lock", None)
         state.pop("_breaker", None)
+        state.pop("_shadow", None)
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self._stats_lock = threading.Lock()
         self._breaker = self._build_breaker()
+        self._shadow = self._build_shadow()
 
     def _local_ocr_available(self) -> bool:
         """True when Tesseract OCR can run; warns once per processor otherwise."""
@@ -274,6 +289,8 @@ class OCRProcessor(ThreadLocalStateMixin):
             stats = dict(self._stats)
         if self._breaker is not None:
             stats["breaker_opens"] = self._breaker.opens
+        if self._shadow is not None:
+            stats.update(self._shadow.stats())
         return stats
 
     def _fallback(self, reason: str) -> None:
@@ -334,7 +351,7 @@ class OCRProcessor(ThreadLocalStateMixin):
                 return outcome
         self._count(STAT_PAGES_TEXTRACT)
         try:
-            return self._textract_detect(img_bytes), ""
+            text = self._textract_detect(img_bytes)
         except TextractTransientError as e:
             log_warning(logger, f"AWS Textract unavailable after retries ({e}); page skipped.")
             return "", _OCR_FAILURE_THROTTLED
@@ -344,6 +361,9 @@ class OCRProcessor(ThreadLocalStateMixin):
         except Exception as e:
             logger.error(f"Error during AWS Textract processing: {type(e).__name__}")
             return "", _OCR_FAILURE_ERROR
+        if self._shadow is not None and not use_ocr_api:
+            self._shadow.submit(img_bytes, text)
+        return text, ""
 
     def _textract_detect(self, img_bytes: bytes) -> str:
         return retry_until_deadline(
