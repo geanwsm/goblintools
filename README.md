@@ -756,6 +756,16 @@ The PDF's font maps character codes to custom glyph names with no working `/ToUn
 
 ---
 
+## Release highlights (0.18.0)
+
+A second OCR backend that speaks the Textract `DetectDocumentText` protocol (the self-hosted `ocr-api` service) can now serve part of the OCR traffic, with Textract as the fallback. Nothing changes unless `ocr_endpoint_url` is set. See *Self-hosted OCR endpoint (Textract-compatible)* under OCR-Enabled Extraction.
+
+- **Per-document routing**: `ocr_traffic_percent` sends a deterministic share of documents (by hash of the PDF path) to the endpoint, so a whole document uses the same backend.
+- **Per-page fallback to Textract** on endpoint 5xx, throttling, timeout or connection errors, and when the page's mean line confidence is below `ocr_min_confidence` (default 96, the hybrid rule validated on a 348-page golden set: about 5% of pages go to Textract and entity recall matches Textract's). Invalid input from the endpoint is not retried on Textract and goes to `failed_pages`.
+- **Circuit breaker per process and endpoint**: after repeated failures every page goes straight to Textract for a while, then a single probe decides whether to close it.
+- **Shadow mode** (`ocr_shadow_rate`): a sample of Textract pages is also sent to the endpoint in the background to compare entities, token F1, latency and confidence, never delaying the real extraction and never logging page text.
+- **Counters**: `ocr_backend_stats()` reports pages per backend, fallbacks by reason, rejections, breaker openings and shadow metrics.
+
 ## Release highlights (0.17.1)
 
 Lower peak memory and less repeated parsing on PDFs with broken text layers or oversized content streams. Measured on six real bidding packages (OCR stubbed, same container image as production), with byte-identical extracted text on all six: the worst package went from 4,917 MB to 259 MB peak, three packages extracted concurrently went from 5,902 MB to 1,331 MB, and the total time of the six went from about 19 to 9 minutes.
