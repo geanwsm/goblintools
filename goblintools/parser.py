@@ -137,7 +137,12 @@ _GLYPH_NAME_TOKEN_RE = re.compile(r"^/[A-Za-z]{0,4}\d{1,5}$")
 _CID_TOKEN_RE = re.compile(r"\(cid:\d+\)")
 
 
-_LEADER_RE = re.compile(r"[.\u2026_\-\u2013\u2014=\u00b7*]{3,}|(?:[.\u00b7] ?){3,}")
+_LEADER_RE = re.compile(r"[.\u2026_\-\u2013\u2014=\u00b7*:~]{3,}|(?:[.\u00b7] ?){3,}")
+_COORDINATE_RE = re.compile(
+    r"(?<!\S)-?\d{1,3}(?:[.,]\d+)?\u00b0(?:\s?\d{1,2}(?:[.,]\d+)?['\u2032])?"
+    r"(?:\s?\d{1,2}(?:[.,]\d+)?[\"\u2033])?[NSEWOL]?(?!\S)"
+    r"|(?<!\S)\d+(?:[.,]\d+)?[\"\u2033][NSEWOL](?!\S)"
+)
 _STRUCTURED_TOKEN_RE = re.compile(
     r"(?<!\S)[(\[]?(?:R\$|US\$)?[+\-\u2010\u2013\u2212]?"
     r"[0-9A-Z]*[0-9][0-9A-Z]*(?:[.,:/\-\u2010\u2013][0-9A-Z]+)*[%\u00ba\u00aa]?[)\]]?[.,;:]?(?!\S)"
@@ -145,10 +150,24 @@ _STRUCTURED_TOKEN_RE = re.compile(
 _LONE_MARK_RE = re.compile(r"(?<!\S)(?:R\$|US\$|%|[|/:;,.\-\u2013\u2014()\[\]#\u00ba\u00aa])(?!\S)")
 
 
+_NUMERIC_CODE_RE = re.compile(r"(?<!\S)[0-9A-Z.,:/\-\u2010\u2013\u2212()\[\]%\u00ba\u00aa$]+(?!\S)")
+
+
+def _drop_numeric_code(match: "re.Match[str]") -> str:
+    token = match.group(0)
+    if _GLYPH_NAME_TOKEN_RE.match(token):
+        return token
+    digits = sum(c.isdigit() for c in token)
+    letters = sum(c.isalpha() for c in token)
+    return " " if digits and digits >= letters else token
+
+
 def _strip_structured_content(text: str) -> str:
     text = _LEADER_RE.sub(" ", text)
+    text = _COORDINATE_RE.sub(" ", text)
     text = "".join(" " if unicodedata.category(c) == "So" else c for c in text)
     text = _STRUCTURED_TOKEN_RE.sub(" ", text)
+    text = _NUMERIC_CODE_RE.sub(_drop_numeric_code, text)
     return _LONE_MARK_RE.sub(" ", text)
 
 
@@ -220,7 +239,7 @@ def _looks_like_encoded_glyphs(
 def _letter_poor_beyond_structure(text: str, min_letter_ratio: float) -> bool:
     if not any(not c.isspace() for c in text):
         return True
-    rest = _strip_structured_content(text)
+    rest = " ".join(dict.fromkeys(_strip_structured_content(text).split()))
     if sum(1 for c in rest if not c.isspace()) < _STRUCTURED_MIN_REST_CHARS:
         return False
     return _letter_ratio(rest) < min_letter_ratio
@@ -355,6 +374,7 @@ _URL_RE = re.compile(
     r"|\S*[?&][\w.-]+=\S*",
     re.IGNORECASE,
 )
+_LEGACY_URL_RE = re.compile(r"https?://\S+|\bwww\.\S+", re.IGNORECASE)
 _BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
 _MATH_ALNUM_RE = re.compile("[\U0001D400-\U0001D7FF]")
 
@@ -368,11 +388,34 @@ def _is_encoded_run(match: "re.Match[str]") -> str:
     return run
 
 
+_URL_TAIL_RE = re.compile(r"(?:https?://|\bwww\.)\S*\s*$", re.IGNORECASE)
+
+
+def _drop_wrapped_urls(text: str) -> str:
+    kept = []
+    in_url = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if in_url and stripped and " " not in stripped and not _URL_TAIL_RE.match(stripped):
+            continue
+        in_url = False
+        tail = _URL_TAIL_RE.search(line)
+        if tail:
+            in_url = True
+            line = line[: tail.start()]
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _legacy_normalize_for_detection(text: str) -> str:
+    return _LEGACY_URL_RE.sub(" ", unicodedata.normalize("NFKC", text))
+
+
 def _normalize_for_detection(text: str) -> str:
     """NFKC-fold (``ﬁ``->``fi``, ``²``->``2``, ``º``->``o``) and drop URLs so the
     substitution-cipher heuristic judges only real prose. Applied to the text the
     detector inspects — never to the text :class:`TextExtractor` returns."""
-    text = _MATH_ALNUM_RE.sub(" ", text)
+    text = _drop_wrapped_urls(_MATH_ALNUM_RE.sub(" ", text))
     text = _URL_RE.sub(" ", unicodedata.normalize("NFKC", text))
     return _BASE64_RUN_RE.sub(_is_encoded_run, text)
 
@@ -457,6 +500,7 @@ def _looks_like_glued_words(token: str) -> bool:
     )
 
 
+_TITLE_CASE_CHAIN_RE = re.compile(r"^(?:[A-Z][a-z]{1,}){3,}[A-Z]{0,3}$")
 _LOWER_ACCENTED = frozenset("áàâãäéèêëíìîïóòôõöúùûüçñ")
 
 
@@ -485,6 +529,8 @@ def _is_cipher_token(token: str) -> bool:
         return False
     if _is_caps_word_with_lowercase_accents(token):
         return False
+    if _TITLE_CASE_CHAIN_RE.match(token):
+        return False
     idx = next(
         (i for i in range(2, len(token)) if token[i].isupper() and token[i - 1].islower()),
         None,
@@ -497,12 +543,12 @@ def _is_cipher_token(token: str) -> bool:
     return True
 
 
-def _cipher_windows(text, window, step, min_tokens):
+def _cipher_windows(text, window, step, min_tokens, normalize=None):
     """Yield ``(cipher_token_rate, window_tokens)`` for each sliding window, skipping
     windows with no cipher-shaped tokens and windows whose cipher tokens are
     repetition-dominated (jargon, not corruption — see
     ``_SUBST_CIPHER_MIN_DISTINCT_RATIO``)."""
-    tokens = _tokenize_words(_normalize_for_detection(text))
+    tokens = _tokenize_words((normalize or _normalize_for_detection)(text))
     n = len(tokens)
     if n < min_tokens:
         return
@@ -533,9 +579,12 @@ def _substitution_cipher_score(
     """Worst sliding-window fraction of word-tokens that look cipher-shaped
     (see :func:`_is_cipher_token`). 0.0 when there is not enough text to judge."""
     try:
-        return max(
-            (rate for rate, _ in _cipher_windows(text, window, step, min_tokens)),
-            default=0.0,
+        return min(
+            max(
+                (rate for rate, _ in _cipher_windows(text, window, step, min_tokens, normalize)),
+                default=0.0,
+            )
+            for normalize in (_normalize_for_detection, _legacy_normalize_for_detection)
         )
     except Exception:
         return 0.0
@@ -567,22 +616,32 @@ def _looks_like_substitution_cipher(
     replacing good text (see :func:`_recovery_is_improvement`).
     """
     try:
-        for rate, seg in _cipher_windows(text, window, step, min_tokens):
-            if rate < midcap_soft:
-                continue
-            dr = dict_hit_rate(seg)
-            if rate >= midcap_hard and dr < dict_hard:
-                return True
-            if midcap_soft <= rate < midcap_hard and dr < dict_soft:
-                return True
-        return False
+        return all(
+            _any_cipher_window(
+                _cipher_windows(text, window, step, min_tokens, normalize),
+                midcap_hard, midcap_soft, dict_hard, dict_soft,
+            )
+            for normalize in (_normalize_for_detection, _legacy_normalize_for_detection)
+        )
     except Exception:
         return False
 
 
+def _any_cipher_window(windows, midcap_hard, midcap_soft, dict_hard, dict_soft) -> bool:
+    for rate, seg in windows:
+        if rate < midcap_soft:
+            continue
+        dr = dict_hit_rate(seg)
+        if rate >= midcap_hard and dr < dict_hard:
+            return True
+        if midcap_soft <= rate < midcap_hard and dr < dict_soft:
+            return True
+    return False
+
+
 def _fragment_windows(text: str, window: int, step: int, min_tokens: int):
     """Yield ``(two_char_ratio, two_char_dict_rate)`` for each sliding window."""
-    normalized = _normalize_for_detection(text)
+    normalized = _legacy_normalize_for_detection(text)
     if _lone_lowercase_ratio(normalized) < _FRAGMENT_MIN_LONE_LOWER:
         return
     tokens = _tokenize_words(normalized)
@@ -1782,8 +1841,11 @@ class TextExtractor(ThreadLocalStateMixin):
         ) if len(report.pages) == len(page_texts) else extracted_text
         if (
             not _has_meaningful_text(extracted_text)
-            or _looks_like_encoded_glyphs(unhandled_text)
-            or _substitution_cipher_score(unhandled_text) >= _SUBST_CIPHER_MIDCAP_STRONG
+            or (_looks_like_encoded_glyphs(extracted_text) and _looks_like_encoded_glyphs(unhandled_text))
+            or min(
+                _substitution_cipher_score(extracted_text),
+                _substitution_cipher_score(unhandled_text),
+            ) >= _SUBST_CIPHER_MIDCAP_STRONG
         ):
             if self.ocr_handler:
                 logger.info(f"OCR required for file: {file_path}")

@@ -1798,7 +1798,11 @@ def test_numbers_and_leaders_alone_are_not_garbage():
 
 
 def test_punctuation_garbage_between_numbers_is_still_garbage():
-    garbage = " ".join(["12/03", "#$%&'", "R$ 4,00", "()*+<=>", "?@[]^"] * 20)
+    prose = (_FIX / "clean_edital_1.txt").read_text(encoding="utf-8")[:2500]
+    symbols = "!#$%&()*+<=>?@[]^{|}~;'"
+    table = {c: symbols[i % len(symbols)] for i, c in enumerate("abcdefghijklmnopqrstuvwxyzáàâãéêíóôõúç")}
+    garbage = "".join(table.get(c.lower(), c) for c in prose)
+    garbage += " 12/03/2026 R$ 4.500,00 " * 10
     assert _looks_like_encoded_glyphs(garbage) is True
 
 
