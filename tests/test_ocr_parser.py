@@ -600,3 +600,55 @@ def test_processor_survives_pickle_without_its_thread_state():
 
     assert restored.last_failed_pages == {}
     assert restored.config == processor.config
+
+
+def test_known_pages_are_neither_rasterized_nor_sent_to_ocr(monkeypatch):
+    converted = []
+    monkeypatch.setattr(
+        ocr_module, "convert_from_path", lambda path, **kw: converted.append(kw["first_page"]) or [_page_image()]
+    )
+    monkeypatch.setattr(ocr_module, "_pdf_page_count", lambda path: 4)
+    processor = _aws_processor()
+
+    pages = processor.extract_text_from_pdf_by_pages("scan.pdf", known={1: "lida antes", 3: "tambem"})
+
+    assert pages == ["pagina", "lida antes", "pagina", "tambem"]
+    assert converted == [1, 3]
+    assert processor._process_page_aws_with_reason.call_count == 2
+
+
+def test_whole_document_text_with_known_pages_keeps_the_join(monkeypatch):
+    monkeypatch.setattr(ocr_module, "convert_from_path", lambda path, **kw: [_page_image()])
+    monkeypatch.setattr(ocr_module, "_pdf_page_count", lambda path: 2)
+
+    assert _aws_processor().extract_text_from_pdf("scan.pdf", known={0: "conhecida"}) == "conhecida pagina"
+
+
+def test_local_ocr_skips_known_pages(monkeypatch):
+    monkeypatch.setattr(ocr_module, "convert_from_path", lambda path, **kw: [_page_image()])
+    monkeypatch.setattr(ocr_module, "_pdf_page_count", lambda path: 3)
+    monkeypatch.setattr(ocr_module.multiprocessing, "cpu_count", lambda: 2)
+    mapped = []
+
+    class _FakePool:
+        def __init__(self, processes):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def map(self, func, items):
+            mapped.append(len(items))
+            return ["local" for _ in items]
+
+    monkeypatch.setattr(ocr_module.multiprocessing, "Pool", _FakePool)
+    processor = OCRProcessor(OCRConfig(use_aws=False))
+    monkeypatch.setattr(processor, "_local_ocr_available", lambda: True)
+
+    pages = processor.extract_text_from_pdf_by_pages("scan.pdf", known={1: "conhecida"})
+
+    assert pages == ["local", "conhecida", "local"]
+    assert sum(mapped) == 2

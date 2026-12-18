@@ -1668,3 +1668,95 @@ def test_pdfplumber_page_text_reads_pages_without_close_method():
     with patch("pdfplumber.open", return_value=pdf):
         out = TextExtractor()._pdfplumber_page_text("x.pdf", [0, 1])
     assert out == {0: "texto", 1: "texto"}
+
+
+def test_whole_document_ocr_reuses_pages_already_read_by_the_page_fallback(monkeypatch, caplog):
+    pytest.importorskip("reportlab")
+    import goblintools.parser as p
+
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
+        path = f.name
+    try:
+        _write_pdf_lines(path, _SCANNED_TEXT)
+        monkeypatch.setattr(p, "_substitution_cipher_score", lambda *a, **k: 0.25)
+        ex = TextExtractor()
+        handler = MagicMock()
+        handler.last_failed_pages = {}
+        handler.extract_text_from_pdf_page_indices.return_value = {1: "PAGINA DO FALLBACK"}
+        handler.extract_text_from_pdf.return_value = "TEXTO RECUPERADO VIA OCR"
+        ex.ocr_handler = handler
+        with caplog.at_level(logging.INFO, logger="goblintools.parser"):
+            with patch.object(ex, "_pypdf_extract_pages", return_value=([_SCANNED_TEXT, ""], {1}, False)):
+                ex.extract_from_file(path)
+
+        handler.extract_text_from_pdf.assert_called_once_with(path, known={1: "PAGINA DO FALLBACK"})
+        assert "reusing 1 page(s) already read by OCR" in caplog.text
+    finally:
+        os.unlink(path)
+
+
+def test_whole_document_ocr_without_earlier_ocr_keeps_the_plain_call(monkeypatch):
+    pytest.importorskip("reportlab")
+    import goblintools.parser as p
+
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
+        path = f.name
+    try:
+        _write_pdf_lines(path, _SCANNED_TEXT)
+        monkeypatch.setattr(p, "_substitution_cipher_score", lambda *a, **k: 0.25)
+        ex = TextExtractor()
+        ex.ocr_handler = MagicMock()
+        ex.ocr_handler.extract_text_from_pdf.return_value = "TEXTO RECUPERADO VIA OCR"
+        ex.extract_from_file(path)
+
+        ex.ocr_handler.extract_text_from_pdf.assert_called_once_with(path)
+    finally:
+        os.unlink(path)
+
+
+def test_identical_files_in_a_folder_are_extracted_once(tmp_path, caplog):
+    for name in ("anexo_10.txt", "anexo_11.txt", "anexo_12.txt"):
+        (tmp_path / name).write_text("texto do anexo repetido no edital")
+    (tmp_path / "anexo_2.txt").write_text("outro anexo com texto proprio")
+    ex = TextExtractor()
+    calls = []
+    original = ex.extract_from_file
+
+    def counting(file_path, display_path=None):
+        calls.append(display_path)
+        return original(file_path, display_path=display_path)
+
+    ex.extract_from_file = counting
+    with caplog.at_level(logging.INFO, logger="goblintools.parser"):
+        text = ex.extract_from_folder(str(tmp_path))
+
+    assert calls == ["anexo_10.txt", "anexo_2.txt"]
+    for name in ("anexo_10.txt", "anexo_11.txt", "anexo_12.txt"):
+        assert f'file_path_pwd:"{name}"\ntexto do anexo repetido no edital' in text
+    assert text.count("texto do anexo repetido no edital") == 3
+    assert "anexo_11.txt: same content as anexo_10.txt; text reused" in caplog.text
+
+
+def test_identical_files_keep_the_folder_text_unchanged(tmp_path):
+    for name in ("a.txt", "b.txt"):
+        (tmp_path / name).write_text("conteudo identico nos dois arquivos")
+    ex = TextExtractor()
+    expected = "\n\n".join(
+        ex.extract_from_file(str(tmp_path / name), display_path=name) for name in ("a.txt", "b.txt")
+    )
+
+    assert TextExtractor().extract_from_folder(str(tmp_path)) == expected
+
+
+def test_identical_pdfs_share_the_extraction_report(tmp_path):
+    pytest.importorskip("reportlab")
+    _write_pdf_lines(
+        str(tmp_path / "anexo_10.pdf"),
+        "Pregao eletronico para contratacao de servico de limpeza. Valor estimado cinquenta mil reais.",
+    )
+    (tmp_path / "anexo_11.pdf").write_bytes((tmp_path / "anexo_10.pdf").read_bytes())
+    ex = TextExtractor()
+    ex.extract_from_folder(str(tmp_path))
+
+    assert set(ex.last_extraction_reports) == {"anexo_10.pdf", "anexo_11.pdf"}
+    assert ex.last_extraction_reports["anexo_11.pdf"] is ex.last_extraction_reports["anexo_10.pdf"]

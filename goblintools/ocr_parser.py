@@ -3,7 +3,7 @@ import os
 import logging
 import threading
 from collections import Counter
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import AbstractSet, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import boto3
 import numpy as np
@@ -430,7 +430,7 @@ class OCRProcessor(ThreadLocalStateMixin):
 
         return pytesseract.image_to_string(corrected, lang=self.config.tesseract_lang)
 
-    def _iter_page_images(self, pdf_path: str):
+    def _iter_page_images(self, pdf_path: str, skip: AbstractSet[int] = frozenset()):
         """Yield page images one at a time (0-based index, image).
 
         Rasterizing the whole document at once holds every page in memory
@@ -450,6 +450,9 @@ class OCRProcessor(ThreadLocalStateMixin):
         page_number = 0
         while last_page is None or page_number < last_page:
             page_number += 1
+            if page_number - 1 in skip:
+                yield page_number - 1, None
+                continue
             try:
                 images = convert_from_path(
                     pdf_path,
@@ -467,17 +470,24 @@ class OCRProcessor(ThreadLocalStateMixin):
                 return
             yield page_number - 1, images[0]
 
-    def extract_text_from_pdf(self, pdf_path: str) -> str:
-        return ' '.join(self.extract_text_from_pdf_by_pages(pdf_path)).strip()
+    def extract_text_from_pdf(self, pdf_path: str, known: Optional[Mapping[int, str]] = None) -> str:
+        return ' '.join(self.extract_text_from_pdf_by_pages(pdf_path, known=known)).strip()
 
-    def extract_text_from_pdf_by_pages(self, pdf_path: str) -> List[str]:
+    def extract_text_from_pdf_by_pages(
+        self, pdf_path: str, known: Optional[Mapping[int, str]] = None
+    ) -> List[str]:
         """Extract text from PDF returning a list of pages"""
         self.last_failed_pages = {}
+        known = known or {}
+        skip = frozenset(known)
         if self._use_aws_effective:
             use_ocr_api = self.routes_to_ocr_api(str(pdf_path))
             before = self.ocr_backend_stats() if use_ocr_api else None
             pages: List[str] = []
-            for index, image in self._iter_page_images(pdf_path):
+            for index, image in self._iter_page_images(pdf_path, skip):
+                if image is None:
+                    pages.append(known[index])
+                    continue
                 text, reason = self._process_page_aws_with_reason(np.array(image), use_ocr_api)
                 if reason:
                     self.last_failed_pages[index] = reason
@@ -494,17 +504,29 @@ class OCRProcessor(ThreadLocalStateMixin):
         n_workers = max(1, multiprocessing.cpu_count())
         extracted: List[str] = []
         batch = []
+        pending: List[Optional[str]] = []
         pool = None
+
+        def flush(size: int):
+            nonlocal pool, batch
+            pool = pool or multiprocessing.Pool(processes=size).__enter__()
+            results = iter(pool.map(self._process_page_local, batch))
+            extracted.extend(next(results) if slot is None else slot for slot in pending)
+            batch = []
+            pending.clear()
+
         try:
-            for _, image in self._iter_page_images(pdf_path):
+            for index, image in self._iter_page_images(pdf_path, skip):
+                if image is None:
+                    pending.append(known[index])
+                    continue
                 batch.append(image)
+                pending.append(None)
                 if len(batch) == n_workers:
-                    pool = pool or multiprocessing.Pool(processes=n_workers).__enter__()
-                    extracted.extend(pool.map(self._process_page_local, batch))
-                    batch = []
+                    flush(n_workers)
             if batch:
-                pool = pool or multiprocessing.Pool(processes=min(n_workers, len(batch))).__enter__()
-                extracted.extend(pool.map(self._process_page_local, batch))
+                flush(min(n_workers, len(batch)))
+            extracted.extend(pending)
         finally:
             if pool is not None:
                 pool.__exit__(None, None, None)
