@@ -1,0 +1,25 @@
+Projeto de Engenharia Rodoviária para Obras de Duplicação e Restauração com Aumento de Capacidade da Rua Dona 
+Franci
+ 
+sca - Rua Edmundo Doubrawa 
+Tabela 22 - Velocidade média em fluxo livre para as situações pavimentada / não pavimentada 
+Desta forma, foram considerados para situação atual as velocidades de cada classe de veículo 
+considerando a via pavimentada e a dificuldade de trafegabilidade média. Após as intervenções, a 
+dificuldade considerada foi fácil, sendo assim, é possível calcular a diferença do tempo de viagem 
+entre os cenários com e sem projeto  (DTVi). Aplicando a equação apresentada para a elasticidade 
+relativa, verificar-se que o tempo de viagem atual (TVi) também é dado considerando a divisão da 
+velocidade no cenário futuro pela distância do segmento. Simplificando a equação, a elasticidade 
+relativa (Ei) pode ser dada conforme abaixo. 
+𝑉𝑉𝑇𝑇𝑉𝑉𝐸𝐸 = 𝑉𝑉𝑉𝑉𝑇𝑇𝑉𝑉𝑉𝑉𝐸𝐸𝑓𝑓𝑉𝑉𝑓𝑓𝑉𝑉 𝑠𝑠𝑉𝑉𝑓𝑓 𝑝𝑝𝑝𝑝𝑉𝑉𝑝𝑝𝑉𝑉𝑝𝑝𝑉𝑉 − 𝑉𝑉𝑉𝑉𝑇𝑇𝑉𝑉𝑉𝑉𝐸𝐸𝑓𝑓𝑉𝑉𝑓𝑓𝑉𝑉 𝑉𝑉𝑉𝑉𝑓𝑓 𝑝𝑝𝑝𝑝𝑉𝑉𝑝𝑝𝑉𝑉𝑝𝑝𝑉𝑉
+𝑉𝑉𝑉𝑉𝑇𝑇𝑉𝑉𝑉𝑉𝐸𝐸𝑓𝑓𝑉𝑉𝑓𝑓𝑉𝑉 𝑠𝑠𝑉𝑉𝑓𝑓 𝑝𝑝𝑝𝑝𝑉𝑉𝑝𝑝𝑉𝑉𝑝𝑝𝑉𝑉
+𝑉𝑉𝑇𝑇𝑉𝑉𝐸𝐸 (𝑓𝑓𝑉𝑉𝑝𝑝𝑉𝑉𝑠𝑠 𝑉𝑉 𝑝𝑝𝑉𝑉𝑠𝑠𝑠𝑠𝑉𝑉𝐸𝐸𝑉𝑉) = 80,5 − 91,2
+80,5 = −0,133 
+𝑉𝑉𝑇𝑇𝑉𝑉𝐸𝐸 (𝑉𝑉𝑉𝑉𝑇𝑇𝑉𝑉𝑝𝑝𝐸𝐸𝑐𝑐𝑉𝑉) = 69 − 79,3
+69 =  −0,149 
+𝑉𝑉𝑇𝑇𝑉𝑉𝐸𝐸 (𝑉𝑉𝑉𝑉𝑓𝑓𝐸𝐸𝑐𝑐ℎã𝑉𝑉 𝑇𝑇𝑉𝑉𝑐𝑐𝑉𝑉 𝑉𝑉  𝑓𝑓é𝑓𝑓𝐸𝐸𝑉𝑉) = 47 − 56,9
+47 = −0,211 
+𝑉𝑉𝑇𝑇𝑉𝑉𝐸𝐸 (𝑝𝑝𝑉𝑉𝑠𝑠𝑉𝑉𝑓𝑓𝑉𝑉) = 34 − 43,2
+34 =  −0,271 
+𝑉𝑉𝑇𝑇𝑉𝑉𝐸𝐸 (𝑉𝑉𝑉𝑉𝑝𝑝𝑝𝑝𝑉𝑉𝑝𝑝𝑉𝑉) = 34 − 43,2
+34 = −0,271 
+50

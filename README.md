@@ -757,6 +757,18 @@ The PDF's font maps character codes to custom glyph names with no working `/ToUn
 
 ---
 
+## Release highlights (0.18.2)
+
+Fewer false alarms of a broken text layer, so legitimate pages are not sent to OCR. On 97 production PDFs that raised the alarm, OCR went from 4,666 pages (773 page by page plus 3,893 in whole-document re-reads) to 41, all of them real cases (glyph names, punctuation substitution, shifted-font cipher, poor embedded OCR, a scanned page without text); no page that was not sent before is sent now. The rejected alarms were bid logs, price, unit and traffic tables, summaries, signature blocks, e-mail printouts, equations and all-caps text with lowercase accents.
+
+- **Letter density ignores structured content**: dot and underscore leaders, well-formed numbers (dates, times, CNPJ/CPF, money, percentages), upper-case alphanumeric codes and pictographs are discounted before the low-letter test. What is left must still be letter-poor to count as garbage; a page with no text at all still counts.
+- **Cipher score ignores encoded runs and technical tokens**: base64/hash runs, URLs without a scheme and query strings, and Unicode mathematical letters (equations) are removed before scoring; an all-caps word whose only lowercase letters are accented (``SEGURANçA``) is not a cipher token.
+- **Whitespace fragmentation needs lone lowercase letters**: at least 8% of the alphabetic runs must be single lowercase letters (fragmented prose sits at 17-32%), so lists of codes and short words (``SAIA – 105``, ``PFR1 – SE–X–X–JD``) are not mistaken for it.
+- **Lone letters must vary**: the fragmentation signal also needs at least 6 distinct lone lowercase letters, so a repeated unit (``100 m``) does not count.
+- **Blank pages without images are not sent to OCR**: a page whose text layer is only whitespace goes to OCR only when it holds an image (any XObject or inline image); otherwise there is nothing to read.
+- **Symbol-font text is decoded without OCR**: a page whose characters sit in the private-use range U+F020-U+F0FF (a symbol font mapping each byte to U+F0xx) is shifted back and kept when the result reads as text.
+- **Whole-document OCR judges only pages not recovered one by one**: pages the per-page path already replaced no longer trigger a full re-read of an otherwise clean PDF. A document with no meaningful text is still re-read in full.
+
 ## Release highlights (0.18.1)
 
 Less OCR for the same text. The extracted text does not change.
