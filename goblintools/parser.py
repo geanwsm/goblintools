@@ -2,6 +2,7 @@ import dataclasses
 import codecs
 import csv
 import datetime
+import hashlib
 import logging
 import os
 import posixpath
@@ -834,6 +835,18 @@ def _pptx_shape_lines(shapes, depth: int, truncated: List[bool]) -> List[str]:
     return lines
 
 
+
+def _file_digest(file_path: str) -> Optional[str]:
+    digest = hashlib.sha256()
+    try:
+        with open(file_path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
 class TextExtractor(ThreadLocalStateMixin):
     """Main class for handling text extraction from various file formats."""
 
@@ -1051,6 +1064,7 @@ class TextExtractor(ThreadLocalStateMixin):
             return ""
 
         all_texts = []
+        seen: Dict[str, Tuple[str, str, Optional[ExtractionReport]]] = {}
         # Sorted walk: text order must not depend on the filesystem.
         for root, dirs, files in os.walk(folder_path):
             dirs.sort()
@@ -1064,11 +1078,24 @@ class TextExtractor(ThreadLocalStateMixin):
                     continue
 
                 rel_path = os.path.relpath(file_path, folder_path)
+                digest = _file_digest(file_path)
+                if digest is not None and digest in seen:
+                    first_path, body, first_report = seen[digest]
+                    logger.info("%s: same content as %s; text reused", rel_path, first_path)
+                    if first_report is not None:
+                        self.last_extraction_reports[rel_path] = first_report
+                    if body:
+                        all_texts.append(f'file_path_pwd:"{rel_path}"\n{body}')
+                    continue
                 text = self.extract_from_file(file_path, display_path=rel_path)
                 if self.last_extraction_report is not None:
                     self.last_extraction_reports[rel_path] = self.last_extraction_report
                 if text:
                     all_texts.append(text)
+                if digest is not None:
+                    tag = f'file_path_pwd:"{rel_path}"\n'
+                    body = text[len(tag):] if text.startswith(tag) else ""
+                    seen[digest] = (rel_path, body, self.last_extraction_report)
 
         return '\n\n'.join(all_texts)
 
@@ -1504,6 +1531,7 @@ class TextExtractor(ThreadLocalStateMixin):
         page_texts: List[str] = []
         has_images = False
         extracted_text = ""
+        ocr_known: Dict[int, str] = {}
         report = ExtractionReport(path=file_path)
 
         def run_pypdf(path: str) -> Tuple[List[str], Set[int], bool]:
@@ -1568,6 +1596,12 @@ class TextExtractor(ThreadLocalStateMixin):
             page_texts = self._recover_glyph_garbage_pages(
                 file_path, page_texts, failed, report
             )
+            ocr_known = {
+                pe.index: page_texts[pe.index]
+                for pe in report.pages
+                if pe.status == RECOVERED and pe.engine == "ocr"
+                and 0 <= pe.index < len(page_texts) and page_texts[pe.index]
+            }
 
             if self.extract_tables and page_texts:
                 page_texts = self._merge_tables_into_page_texts(file_path, page_texts)
@@ -1604,7 +1638,15 @@ class TextExtractor(ThreadLocalStateMixin):
         ):
             if self.ocr_handler:
                 logger.info(f"OCR required for file: {file_path}")
-                ocr_text = self.ocr_handler.extract_text_from_pdf(file_path)
+                if ocr_known:
+                    logger.info(
+                        "%s: reusing %d page(s) already read by OCR",
+                        file_path,
+                        len(ocr_known),
+                    )
+                    ocr_text = self.ocr_handler.extract_text_from_pdf(file_path, known=ocr_known)
+                else:
+                    ocr_text = self.ocr_handler.extract_text_from_pdf(file_path)
                 report.used_ocr = True
                 for pe in report.pages:
                     if pe.status in (CLEAN, CORRUPT_UNRECOVERABLE):

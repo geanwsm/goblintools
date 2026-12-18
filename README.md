@@ -72,7 +72,8 @@ Local OCR's Python dependencies (~300 MB, mostly OpenCV and SciPy) are an option
 
   Affected pages are retried with **pdfplumber → poppler `pdftotext`**, and **per-page OCR** only when the corruption is severe (page cipher rate well past the threshold, or unambiguous `/143`/`(cid:N)` garbage) so a false positive on a table page is not re-OCR'd. Whatever the outcome, `extract_from_file` still returns the best text it has (partially-readable content is not lost) and never replaces good text with an inferior engine's output; the result is summarised on `TextExtractor.last_extraction_report` (see below). Without an `ocr_handler`, unrecoverable pages come back as-is with a `text-layer confidence` warning logged.
 - **`TextExtractor.last_extraction_report`**: after each `extract_from_file` on a **PDF**, this holds an `ExtractionReport` — `overall_status` is `clean` / `partially_recovered` / `corrupt_unrecoverable`, and `pages` lists the per-page `status` and the `engine` that produced each page (`pypdf` / `pdfplumber` / `poppler` / `ocr`). It is `None` before the first call and for inputs other than PDF, images and Office files (see *Office text coverage* below), and reflects **only the last call made by the current thread**: one `TextExtractor` can be shared across threads, and each thread reads its own report (another thread sees `None`). Downstream consumers should treat a non-`clean` status as "do not trust extracted numbers" (write `null` / needs-review rather than a confident `0`).
-- **`TextExtractor.last_extraction_reports`**: after `extract_from_folder`, a `dict` mapping each processed **PDF** (and Office file)'s relative path (same string as its `file_path_pwd` tag) to its `ExtractionReport`. Use this instead of `last_extraction_report` when processing a folder, since the single-value attribute would only reflect the last file.
+- **Whole-document OCR after a per-page fallback**: when the per-page OCR fallback ran and the document still trips the whole-document safety net, the full re-read reuses the pages OCR already returned and only reads the others.
+- **`TextExtractor.last_extraction_reports`**: after `extract_from_folder`, a `dict` mapping each processed **PDF** (and Office file)'s relative path (same string as its `file_path_pwd` tag) to its `ExtractionReport`. Use this instead of `last_extraction_report` when processing a folder, since the single-value attribute would only reflect the last file. Files with identical content (SHA-256) are extracted once: the copies get the same text under their own tag and share the same report object.
 
 ---
 
@@ -755,6 +756,13 @@ The PDF's font maps character codes to custom glyph names with no working `/ToUn
 - **Out of scope**: Real-time streaming, document conversion to other formats, indexing/search, web scraping. OCR requires Tesseract (local) or AWS credentials (cloud). Table extraction from pure scans (Textract TABLES / img2table) is not included yet. Acting on `last_extraction_report` (e.g. writing `null` instead of a wrong value) is the consumer's responsibility.
 
 ---
+
+## Release highlights (0.18.1)
+
+Less OCR for the same text. The extracted text does not change.
+
+- **Identical files in a folder are read once**: `extract_from_folder` hashes each file (SHA-256) and, for a file with the same content as one already read, reuses its text under its own `file_path_pwd` tag and shares its `ExtractionReport`. An edital with the same 1,175-page scanned PDF attached three times went to OCR three times.
+- **Whole-document OCR reuses the pages the per-page fallback already read**: when a PDF first sends its broken pages to OCR and then trips the whole-document safety net, those pages are neither rasterized nor sent to OCR again (`extract_text_from_pdf(..., known={page: text})`). The same edital spent 134 extra OCR pages per copy before the full re-read.
 
 ## Release highlights (0.18.0)
 
