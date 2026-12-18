@@ -1760,3 +1760,141 @@ def test_identical_pdfs_share_the_extraction_report(tmp_path):
 
     assert set(ex.last_extraction_reports) == {"anexo_10.pdf", "anexo_11.pdf"}
     assert ex.last_extraction_reports["anexo_11.pdf"] is ex.last_extraction_reports["anexo_10.pdf"]
+
+
+_FP_DIR = _FIX / "false_positive"
+_TP_DIR = _FIX / "true_positive"
+_FALSE_POSITIVES = sorted(p.stem for p in _FP_DIR.glob("*.txt"))
+_TRUE_POSITIVES = sorted(p.stem for p in _TP_DIR.glob("*.txt"))
+
+
+def _ocr_worthy(text):
+    return (
+        _looks_like_encoded_glyphs(text)
+        or _substitution_cipher_score(text) >= 0.10
+        or _looks_like_whitespace_fragmented(text)
+    )
+
+
+@pytest.mark.parametrize("name", _FALSE_POSITIVES)
+def test_legitimate_production_pages_are_not_sent_to_ocr(name):
+    text = (_FP_DIR / f"{name}.txt").read_text(encoding="utf-8")
+    assert not _ocr_worthy(text)
+
+
+@pytest.mark.parametrize("name", _TRUE_POSITIVES)
+def test_broken_production_pages_are_still_sent_to_ocr(name):
+    text = (_TP_DIR / f"{name}.txt").read_text(encoding="utf-8")
+    assert _ocr_worthy(text)
+
+
+def test_a_whitespace_only_page_still_counts_as_garbage():
+    assert _looks_like_encoded_glyphs(" " * 60 + "\n" * 5) is True
+
+
+def test_numbers_and_leaders_alone_are_not_garbage():
+    table = "\n".join(f"{i:03d} 10/09/2026 08:42:{i % 60:02d} 33.065.699/0001-27 R$ 747.{i:03d},83 ......" for i in range(40))
+    assert _looks_like_encoded_glyphs(table) is False
+
+
+def test_punctuation_garbage_between_numbers_is_still_garbage():
+    prose = (_FIX / "clean_edital_1.txt").read_text(encoding="utf-8")[:2500]
+    symbols = "!#$%&()*+<=>?@[]^{|}~;'"
+    table = {c: symbols[i % len(symbols)] for i, c in enumerate("abcdefghijklmnopqrstuvwxyzáàâãéêíóôõúç")}
+    garbage = "".join(table.get(c.lower(), c) for c in prose)
+    garbage += " 12/03/2026 R$ 4.500,00 " * 10
+    assert _looks_like_encoded_glyphs(garbage) is True
+
+
+def test_caps_words_with_lowercase_accents_are_not_cipher_tokens():
+    from goblintools.parser import _is_cipher_token
+    for token in ("DEFORMAçõES", "SEGURANçA", "HIGIENIZAçãO", "SUPERFíCIE"):
+        assert _is_cipher_token(token) is False
+    assert _is_cipher_token("LICITAgAO") is True
+
+
+def test_base64_runs_and_schemeless_urls_are_ignored_by_the_cipher_score():
+    import base64
+    import hashlib
+    blob = " ".join(
+        base64.b64encode(hashlib.sha256(str(i).encode()).digest()).decode() for i in range(60)
+    )
+    prose = "O contratante deverá apresentar a proposta conforme o edital. " * 20
+    url = " ".join(
+        f"loja.exemplo.com.br/item?IdSku={i}&idLojista=" + base64.b64encode(bytes([i, 7, 9])).decode()
+        + hashlib.md5(str(i).encode()).hexdigest()[:4].upper() + "xQ" for i in range(60)
+    )
+    assert _substitution_cipher_score(prose + blob) < 0.035
+    assert _substitution_cipher_score(prose + url) < 0.035
+
+
+def test_whole_document_net_ignores_pages_recovered_one_by_one(monkeypatch):
+    pytest.importorskip("reportlab")
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
+        path = f.name
+    try:
+        _write_pdf_lines(path, _SCANNED_TEXT)
+        garbage = (_TP_DIR / "shifted_font_cipher.txt").read_text(encoding="utf-8")
+        clean = (_FIX / "clean_edital_1.txt").read_text(encoding="utf-8")[:3000]
+        ex = TextExtractor()
+        handler = MagicMock()
+        handler.last_failed_pages = {}
+        handler.extract_text_from_pdf_page_indices.side_effect = lambda path, idx: {i: garbage for i in idx}
+        ex.ocr_handler = handler
+        pages = [clean, garbage, garbage, garbage]
+        with patch.object(ex, "_pypdf_extract_pages", return_value=(pages, set(), False)), \
+                patch.object(ex, "_pdfplumber_page_text", return_value={}), \
+                patch.object(ex, "_poppler_page_text", return_value={}):
+            ex.extract_from_file(path)
+
+        handler.extract_text_from_pdf.assert_not_called()
+    finally:
+        os.unlink(path)
+
+
+def test_blank_page_without_images_is_not_sent_to_ocr(tmp_path):
+    pytest.importorskip("reportlab")
+    from reportlab.pdfgen import canvas
+    path = tmp_path / "branco.pdf"
+    c = canvas.Canvas(str(path))
+    c.drawString(72, 720, _SCANNED_TEXT)
+    c.showPage()
+    c.showPage()
+    c.save()
+    ex = TextExtractor()
+
+    assert ex._blank_pages_without_images(str(path), {1}, [_SCANNED_TEXT, "   "]) == {1}
+
+
+def test_blank_page_with_an_image_still_goes_to_ocr(tmp_path):
+    pytest.importorskip("reportlab")
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.utils import ImageReader
+    from PIL import Image as PILImage
+    img = tmp_path / "scan.png"
+    PILImage.new("RGB", (40, 40), "white").save(img)
+    path = tmp_path / "escaneado.pdf"
+    c = canvas.Canvas(str(path))
+    c.drawString(72, 720, _SCANNED_TEXT)
+    c.showPage()
+    c.drawImage(ImageReader(str(img)), 72, 72, 400, 600)
+    c.showPage()
+    c.save()
+    ex = TextExtractor()
+
+    assert ex._blank_pages_without_images(str(path), {1}, [_SCANNED_TEXT, "   "]) == set()
+
+
+def test_symbol_font_private_use_text_is_decoded_without_ocr():
+    from goblintools.parser import _decode_symbol_font_text
+    text = (_TP_DIR / "symbol_font_private_use.txt").read_text(encoding="utf-8")
+    decoded = _decode_symbol_font_text(text)
+
+    assert decoded is not None
+    assert "Extensão" in decoded and "SUBSTITUIÇÃO" in decoded
+    assert not _ocr_worthy(decoded)
+
+
+def test_ordinary_text_is_not_touched_by_the_symbol_font_decoder():
+    from goblintools.parser import _decode_symbol_font_text
+    assert _decode_symbol_font_text((_FIX / "clean_edital_1.txt").read_text(encoding="utf-8")) is None

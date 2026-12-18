@@ -137,6 +137,40 @@ _GLYPH_NAME_TOKEN_RE = re.compile(r"^/[A-Za-z]{0,4}\d{1,5}$")
 _CID_TOKEN_RE = re.compile(r"\(cid:\d+\)")
 
 
+_LEADER_RE = re.compile(r"[.\u2026_\-\u2013\u2014=\u00b7*:~]{3,}|(?:[.\u00b7] ?){3,}")
+_COORDINATE_RE = re.compile(
+    r"(?<!\S)-?\d{1,3}(?:[.,]\d+)?\u00b0(?:\s?\d{1,2}(?:[.,]\d+)?['\u2032])?"
+    r"(?:\s?\d{1,2}(?:[.,]\d+)?[\"\u2033])?[NSEWOL]?(?!\S)"
+    r"|(?<!\S)\d+(?:[.,]\d+)?[\"\u2033][NSEWOL](?!\S)"
+)
+_STRUCTURED_TOKEN_RE = re.compile(
+    r"(?<!\S)[(\[]?(?:R\$|US\$)?[+\-\u2010\u2013\u2212]?"
+    r"[0-9A-Z]*[0-9][0-9A-Z]*(?:[.,:/\-\u2010\u2013][0-9A-Z]+)*[%\u00ba\u00aa]?[)\]]?[.,;:]?(?!\S)"
+)
+_LONE_MARK_RE = re.compile(r"(?<!\S)(?:R\$|US\$|%|[|/:;,.\-\u2013\u2014()\[\]#\u00ba\u00aa])(?!\S)")
+
+
+_NUMERIC_CODE_RE = re.compile(r"(?<!\S)[0-9A-Z.,:/\-\u2010\u2013\u2212()\[\]%\u00ba\u00aa$]+(?!\S)")
+
+
+def _drop_numeric_code(match: "re.Match[str]") -> str:
+    token = match.group(0)
+    if _GLYPH_NAME_TOKEN_RE.match(token):
+        return token
+    digits = sum(c.isdigit() for c in token)
+    letters = sum(c.isalpha() for c in token)
+    return " " if digits and digits >= letters else token
+
+
+def _strip_structured_content(text: str) -> str:
+    text = _LEADER_RE.sub(" ", text)
+    text = _COORDINATE_RE.sub(" ", text)
+    text = "".join(" " if unicodedata.category(c) == "So" else c for c in text)
+    text = _STRUCTURED_TOKEN_RE.sub(" ", text)
+    text = _NUMERIC_CODE_RE.sub(_drop_numeric_code, text)
+    return _LONE_MARK_RE.sub(" ", text)
+
+
 def _letter_ratio(text: str) -> float:
     """Fraction of non-whitespace characters in *text* that are letters (any script)."""
     non_space = [c for c in text if not c.isspace()]
@@ -194,11 +228,24 @@ def _looks_like_encoded_glyphs(
         cid_chars = sum(len(m) for m in _CID_TOKEN_RE.findall(text))
         if cid_chars and (cid_chars / len(text)) >= cid_char_ratio_threshold:
             return True
-        if _letter_ratio(text) < min_letter_ratio:
+        if _letter_ratio(text) < min_letter_ratio and _letter_poor_beyond_structure(
+            text, min_letter_ratio
+        ):
             return True
 
     return False
 
+
+def _letter_poor_beyond_structure(text: str, min_letter_ratio: float) -> bool:
+    if not any(not c.isspace() for c in text):
+        return True
+    rest = " ".join(dict.fromkeys(_strip_structured_content(text).split()))
+    if sum(1 for c in rest if not c.isspace()) < _STRUCTURED_MIN_REST_CHARS:
+        return False
+    return _letter_ratio(rest) < min_letter_ratio
+
+
+_STRUCTURED_MIN_REST_CHARS = 20
 
 _WORD_TOKEN_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
 
@@ -258,6 +305,20 @@ _FRAGMENT_DICT_FLOOR = 0.6
 # Whole-document recovery gate: try one pdftotext call when at least this fraction of
 # the broken pages look fragmented (a document-wide producer trait, not per-page).
 _FRAGMENT_DOC_PAGE_FRACTION = 0.4
+_FRAGMENT_MIN_LONE_LOWER = 0.08
+_FRAGMENT_MIN_DISTINCT_LONE = 6
+_FRAGMENT_LONE_STOPWORDS = frozenset({"e", "a", "o", "é", "à", "y"})
+_ALPHA_RUN_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+
+
+def _lone_lowercase_ratio(text: str) -> float:
+    runs = _ALPHA_RUN_RE.findall(text)
+    if not runs:
+        return 0.0
+    lone = [r for r in runs if len(r) == 1 and r.islower() and r not in _FRAGMENT_LONE_STOPWORDS]
+    if len(set(lone)) < _FRAGMENT_MIN_DISTINCT_LONE:
+        return 0.0
+    return len(lone) / len(runs)
 
 
 def _tokenize_words(text: str) -> List[str]:
@@ -307,14 +368,56 @@ _ACRONYM_RE = re.compile(r"^[A-Z]{2,6}$")
 _LEADING_ACRONYM_RE = re.compile(r"^[A-Z]{2,6}(?=[a-zà-ÿ])")
 # URLs leave CamelCase path/query slugs (``/CertificadoAutenticidade?token=v6iHJuY``)
 # that look cipher-shaped; strip them before the detector tokenizes.
-_URL_RE = re.compile(r"https?://\S+|\bwww\.\S+", re.IGNORECASE)
+_URL_RE = re.compile(
+    r"https?://\S+|\bwww\.\S+"
+    r"|\b[\w-]+(?:\.[\w-]+)+/\S*"
+    r"|\S*[?&][\w.-]+=\S*",
+    re.IGNORECASE,
+)
+_LEGACY_URL_RE = re.compile(r"https?://\S+|\bwww\.\S+", re.IGNORECASE)
+_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
+_MATH_ALNUM_RE = re.compile("[\U0001D400-\U0001D7FF]")
+
+
+def _is_encoded_run(match: "re.Match[str]") -> str:
+    run = match.group(0)
+    if any(c.isdigit() for c in run) or "+" in run or "/" in run:
+        return " "
+    if any(c.isupper() for c in run[1:]) and any(c.islower() for c in run):
+        return " "
+    return run
+
+
+_URL_TAIL_RE = re.compile(r"(?:https?://|\bwww\.)\S*\s*$", re.IGNORECASE)
+
+
+def _drop_wrapped_urls(text: str) -> str:
+    kept = []
+    in_url = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if in_url and stripped and " " not in stripped and not _URL_TAIL_RE.match(stripped):
+            continue
+        in_url = False
+        tail = _URL_TAIL_RE.search(line)
+        if tail:
+            in_url = True
+            line = line[: tail.start()]
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _legacy_normalize_for_detection(text: str) -> str:
+    return _LEGACY_URL_RE.sub(" ", unicodedata.normalize("NFKC", text))
 
 
 def _normalize_for_detection(text: str) -> str:
     """NFKC-fold (``ﬁ``->``fi``, ``²``->``2``, ``º``->``o``) and drop URLs so the
     substitution-cipher heuristic judges only real prose. Applied to the text the
     detector inspects — never to the text :class:`TextExtractor` returns."""
-    return _URL_RE.sub(" ", unicodedata.normalize("NFKC", text))
+    text = _drop_wrapped_urls(_MATH_ALNUM_RE.sub(" ", text))
+    text = _URL_RE.sub(" ", unicodedata.normalize("NFKC", text))
+    return _BASE64_RUN_RE.sub(_is_encoded_run, text)
 
 
 def _is_accented(ch: str) -> bool:
@@ -397,6 +500,19 @@ def _looks_like_glued_words(token: str) -> bool:
     )
 
 
+_TITLE_CASE_CHAIN_RE = re.compile(r"^(?:[A-Z][a-z]{1,}){3,}[A-Z]{0,3}$")
+_LOWER_ACCENTED = frozenset("áàâãäéèêëíìîïóòôõöúùûüçñ")
+
+
+def _is_caps_word_with_lowercase_accents(token: str) -> bool:
+    lowers = [c for c in token if c.islower()]
+    return (
+        bool(lowers)
+        and all(c in _LOWER_ACCENTED for c in lowers)
+        and sum(1 for c in token if c.isupper()) >= 2
+    )
+
+
 def _is_cipher_token(token: str) -> bool:
     """True if *token* carries a mid-word lowercase->UPPERCASE transition that is
     not just two real words glued together or a technical code.
@@ -411,6 +527,10 @@ def _is_cipher_token(token: str) -> bool:
         return False
     if _ALLOY_CODE_RE.match(token):
         return False
+    if _is_caps_word_with_lowercase_accents(token):
+        return False
+    if _TITLE_CASE_CHAIN_RE.match(token):
+        return False
     idx = next(
         (i for i in range(2, len(token)) if token[i].isupper() and token[i - 1].islower()),
         None,
@@ -423,12 +543,12 @@ def _is_cipher_token(token: str) -> bool:
     return True
 
 
-def _cipher_windows(text, window, step, min_tokens):
+def _cipher_windows(text, window, step, min_tokens, normalize=None):
     """Yield ``(cipher_token_rate, window_tokens)`` for each sliding window, skipping
     windows with no cipher-shaped tokens and windows whose cipher tokens are
     repetition-dominated (jargon, not corruption — see
     ``_SUBST_CIPHER_MIN_DISTINCT_RATIO``)."""
-    tokens = _tokenize_words(_normalize_for_detection(text))
+    tokens = _tokenize_words((normalize or _normalize_for_detection)(text))
     n = len(tokens)
     if n < min_tokens:
         return
@@ -459,9 +579,12 @@ def _substitution_cipher_score(
     """Worst sliding-window fraction of word-tokens that look cipher-shaped
     (see :func:`_is_cipher_token`). 0.0 when there is not enough text to judge."""
     try:
-        return max(
-            (rate for rate, _ in _cipher_windows(text, window, step, min_tokens)),
-            default=0.0,
+        return min(
+            max(
+                (rate for rate, _ in _cipher_windows(text, window, step, min_tokens, normalize)),
+                default=0.0,
+            )
+            for normalize in (_normalize_for_detection, _legacy_normalize_for_detection)
         )
     except Exception:
         return 0.0
@@ -493,22 +616,35 @@ def _looks_like_substitution_cipher(
     replacing good text (see :func:`_recovery_is_improvement`).
     """
     try:
-        for rate, seg in _cipher_windows(text, window, step, min_tokens):
-            if rate < midcap_soft:
-                continue
-            dr = dict_hit_rate(seg)
-            if rate >= midcap_hard and dr < dict_hard:
-                return True
-            if midcap_soft <= rate < midcap_hard and dr < dict_soft:
-                return True
-        return False
+        return all(
+            _any_cipher_window(
+                _cipher_windows(text, window, step, min_tokens, normalize),
+                midcap_hard, midcap_soft, dict_hard, dict_soft,
+            )
+            for normalize in (_normalize_for_detection, _legacy_normalize_for_detection)
+        )
     except Exception:
         return False
 
 
+def _any_cipher_window(windows, midcap_hard, midcap_soft, dict_hard, dict_soft) -> bool:
+    for rate, seg in windows:
+        if rate < midcap_soft:
+            continue
+        dr = dict_hit_rate(seg)
+        if rate >= midcap_hard and dr < dict_hard:
+            return True
+        if midcap_soft <= rate < midcap_hard and dr < dict_soft:
+            return True
+    return False
+
+
 def _fragment_windows(text: str, window: int, step: int, min_tokens: int):
     """Yield ``(two_char_ratio, two_char_dict_rate)`` for each sliding window."""
-    tokens = _tokenize_words(_normalize_for_detection(text))
+    normalized = _legacy_normalize_for_detection(text)
+    if _lone_lowercase_ratio(normalized) < _FRAGMENT_MIN_LONE_LOWER:
+        return
+    tokens = _tokenize_words(normalized)
     n = len(tokens)
     if n < min_tokens:
         return
@@ -845,6 +981,53 @@ def _file_digest(file_path: str) -> Optional[str]:
     except OSError:
         return None
     return digest.hexdigest()
+
+
+
+def _page_may_hold_image(page) -> bool:
+    try:
+        resources = page.get("/Resources")
+        if isinstance(resources, IndirectObject):
+            resources = resources.get_object()
+        if resources and "/XObject" in resources:
+            xobject = resources["/XObject"]
+            if isinstance(xobject, IndirectObject):
+                xobject = xobject.get_object()
+            if len(xobject):
+                return True
+        contents = page.get_contents()
+        if contents is None:
+            return False
+        return re.search(rb"(?:^|\s)BI(?:\s|$)", contents.get_data()) is not None
+    except Exception:
+        return True
+
+
+
+_SYMBOL_FONT_FIRST = 0xF020
+_SYMBOL_FONT_LAST = 0xF0FF
+_SYMBOL_FONT_MIN_SHARE = 0.3
+
+
+def _decode_symbol_font_char(ch: str) -> str:
+    code = ord(ch)
+    if not _SYMBOL_FONT_FIRST <= code <= _SYMBOL_FONT_LAST:
+        return ch
+    byte = bytes([code - 0xF000])
+    try:
+        return byte.decode("cp1252")
+    except UnicodeDecodeError:
+        return byte.decode("latin-1")
+
+
+def _decode_symbol_font_text(text: str) -> Optional[str]:
+    visible = [c for c in text if not c.isspace()]
+    if not visible:
+        return None
+    shifted = sum(1 for c in visible if _SYMBOL_FONT_FIRST <= ord(c) <= _SYMBOL_FONT_LAST)
+    if shifted < _SYMBOL_FONT_MIN_SHARE * len(visible):
+        return None
+    return "".join(_decode_symbol_font_char(c) for c in text)
 
 
 class TextExtractor(ThreadLocalStateMixin):
@@ -1375,6 +1558,13 @@ class TextExtractor(ThreadLocalStateMixin):
 
         remaining = set(broken_pages)
 
+        for idx in sorted(remaining):
+            cand = _decode_symbol_font_text(page_texts[idx])
+            if cand is not None and _accept(idx, cand):
+                page_texts[idx] = cand
+                _mark(idx, RECOVERED, "symbol-font")
+                remaining.discard(idx)
+
         # Whitespace fragmentation is usually a document-wide producer trait, not
         # per-page corruption: when most broken pages are fragmented, one whole-doc
         # pdftotext call is far cheaper than a subprocess per page.
@@ -1425,6 +1615,7 @@ class TextExtractor(ThreadLocalStateMixin):
             or _substitution_cipher_score(page_texts[idx]) >= _SUBST_CIPHER_MIDCAP_STRONG
             or _looks_like_whitespace_fragmented(page_texts[idx])
         }
+        ocr_worthy -= self._blank_pages_without_images(file_path, ocr_worthy, page_texts)
         if ocr_worthy and self.ocr_handler:
             logger.info(
                 "OCR fallback for %d page(s) of %s (pypdf, pdfplumber and poppler "
@@ -1457,6 +1648,20 @@ class TextExtractor(ThreadLocalStateMixin):
             )
 
         return page_texts
+
+    @with_relaxed_pypdf_limits
+    def _blank_pages_without_images(
+        self, file_path: str, indices: Set[int], page_texts: List[str]
+    ) -> Set[int]:
+        blank = {i for i in indices if not page_texts[i].strip()}
+        if not blank:
+            return set()
+        try:
+            with open(file_path, "rb") as fh:
+                reader = PdfReader(fh)
+                return {i for i in blank if not _page_may_hold_image(reader.pages[i])}
+        except Exception:
+            return set()
 
     def _ocr_failures(self) -> Dict[int, str]:
         failures = getattr(self.ocr_handler, "last_failed_pages", None)
@@ -1631,10 +1836,16 @@ class TextExtractor(ThreadLocalStateMixin):
         # blank/corrupt-page case, and a whole-document substitution cipher. Not gated
         # on has_images: OCR rasterizes regardless, and a broken font /Differences
         # encoding has nothing to do with embedded images.
+        unhandled_text = "\n".join(
+            txt for pe, txt in zip(report.pages, page_texts) if pe.status != RECOVERED
+        ) if len(report.pages) == len(page_texts) else extracted_text
         if (
             not _has_meaningful_text(extracted_text)
-            or _looks_like_encoded_glyphs(extracted_text)
-            or _substitution_cipher_score(extracted_text) >= _SUBST_CIPHER_MIDCAP_STRONG
+            or (_looks_like_encoded_glyphs(extracted_text) and _looks_like_encoded_glyphs(unhandled_text))
+            or min(
+                _substitution_cipher_score(extracted_text),
+                _substitution_cipher_score(unhandled_text),
+            ) >= _SUBST_CIPHER_MIDCAP_STRONG
         ):
             if self.ocr_handler:
                 logger.info(f"OCR required for file: {file_path}")

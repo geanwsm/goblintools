@@ -757,6 +757,18 @@ The PDF's font maps character codes to custom glyph names with no working `/ToUn
 
 ---
 
+## Release highlights (0.18.2)
+
+Fewer false alarms of a broken text layer, so legitimate pages are not sent to OCR. On four samples of production PDFs that raised the alarm (341 files, distinct editais in each sample), OCR went from 7,211 pages to 795; every remaining page is a real case (glyph names, punctuation or control-character substitution, shifted-font cipher, poor or mirrored embedded OCR, a scanned page without text), and no page that 0.18.1 left alone is sent now. The rejected alarms were bid logs, price, unit, budget-code and traffic tables, summaries and separators, signature blocks, e-mail printouts, wrapped marketplace links, keyboard drawings, equations, CAD drawings and all-caps text with lowercase accents.
+
+- **Never more alarms than 0.18.1**: the cipher score is the lower of the old and the new normalization, the cipher test must pass on both, and the fragmentation test keeps the old normalization, so every change below can only remove an alarm.
+- **Letter density ignores structured content**: leaders and separators (``....``, ``____``, ``-:-:-``), well-formed numbers (dates, times, CNPJ/CPF, money, percentages, coordinates), digit-dominated codes (``(00246).02.021.001``, ``608A605A``) and pictographs are discounted, and what is left is judged on its distinct tokens, so a table repeating ``L/(>1000)`` collapses while substitution garbage does not. Glyph names (``/12``) are never discounted, and a page with no text at all still counts.
+- **Cipher score ignores encoded runs and technical tokens**: base64/hash runs, URLs (also without a scheme, with query strings, or wrapped over several lines) and Unicode mathematical letters are removed; an all-caps word whose only lowercase letters are accented (``SEGURANçA``) and a chain of three or more title-case segments (``SysRqScreenPrint``) are not cipher tokens.
+- **Whitespace fragmentation needs varied lone lowercase letters**: at least 8% of the alphabetic runs must be single lowercase letters, with at least 6 distinct ones (fragmented prose has 18-25), so code lists and repeated units (``100 m``) do not count.
+- **Blank pages without images are not sent to OCR**: a whitespace-only page goes to OCR only when it may hold an image (any XObject or inline image).
+- **Symbol-font text is decoded without OCR**: a page whose characters sit in U+F020-U+F0FF is shifted back and kept when the result reads as text.
+- **Whole-document OCR needs the alarm on the whole text and on the pages not recovered one by one**: pages the per-page path already replaced no longer trigger a full re-read of an otherwise clean PDF. A document with no meaningful text is still re-read in full.
+
 ## Release highlights (0.18.1)
 
 Less OCR for the same text. The extracted text does not change.

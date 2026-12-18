@@ -1,0 +1,64 @@
+34
+ SMTP Server (version=TLS1_3, cipher=TLS_AES_256_GCM_SHA384) id 192.0.2.1 
+ via Frontend Transport; Fri, 11 Dec 2026 14:40:40 +0000 
+Received: from pps.filterd (m0294210.ppops.net [192.0.2.1]) 
+ by mx0a-0000ed04.pphosted.com (192.0.2.1/192.0.2.1) with ESMTP id 
+6BBEN6tC134732 
+ for <usuario@exemplo.gov.br>; Fri, 11 Dec 2026 14:40:39 GMT 
+Authentication-Results-Original: ppops.net; spf=pass 
+ smtp.mailfrom=usuario@exemplo.gov.br; dkim=pass 
+ header.d=exemplo.sc.gov.br header.s=fecam; dmarc=pass 
+ header.from=exemplo.sc.gov.br 
+Received: from n170.fecam.sc.gov.br (n170.fecam.sc.gov.br [192.0.2.1]) 
+ by mx0a-0000ed04.pphosted.com (PPS) with ESMTPS id 4jgjvv81gp-1 
+ (version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384 bits=256 verify=NO) 
+ for <usuario@exemplo.gov.br>; Fri, 11 Dec 2026 14:38:09 +0000 (GMT) 
+Received: from main.fecammx.com.br (main.fecammx.com.br [192.0.2.1]) 
+ by n170.fecam.sc.gov.br (Postfix) with ESMTP id 4jmBy649Ngz3KGfF; 
+ Fri, 11 Dec 2026 11:38:06 -0300 (-03) 
+Received: from main.fecammx.com.br (localhost [192.0.2.1]) 
+ by main.fecammx.com.br (Postfix) with ESMTP id 7763D1F97F0; 
+ Fri, 11 Dec 2026 11:38:05 -0300 (-03) 
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=exemplo.sc.gov.br; 
+ s=fecam; t=1796999885; 
+ bh=g2fIaay0FRePYir2ZVXroTf1v8wJjLeZiN6iCJO5UXU=; 
+ h=Reply-To:From:To:References:In-Reply-To:Subject:Date; 
+ b=ZNCEHyf0gWQWG94MlKyBUL3Twb1p4GyANtrVIzxyfluewSYEOl8E2XexP7Hmi+tpA 
+  YHcwGbI0jLcX6WljS6IKNtXJFOTeyS6uJI+CUee7wnyFjRYvrISeZqRv1ccyNO8J5Q 
+  ergd2qC8YgZ8u/dYNuuHH+p75oxieeNORke10ZTe+AONvrM30XK+OiTYc4uqg9LJgo 
+  zSLP69o8b2YBqw1U2uH4PbJWQIZpde07V6vlM5OmH4HjEBpQggjKe7Zn75mnHiZUXD 
+  aiRx6mgfcDe7m4ucuWCkyjOy7Wgj+SnWAUNKc6iglHFobOgpvUyw5DTwfvIvKB3o2h 
+  J3kUrB/n2b+ww== 
+Received: from LICITACAO08 (unknown [192.0.2.1]) 
+ (using TLSv1.2 with cipher ECDHE-RSA-AES128-GCM-SHA256 (128/128 bits)) 
+ (No client certificate requested) 
+ (Authenticated sender: usuario@exemplo.gov.br) 
+ by main.fecammx.com.br (Postfix) with ESMTPSA id A6B1D1F88EA; 
+ Fri, 11 Dec 2026 11:35:36 -0300 (-03) 
+Reply-To: <usuario@exemplo.gov.br> 
+From: =?iso-8859-1?Q?Diretoria_de_Licita=E7=E3o?= 
+<usuario@exemplo.gov.br> 
+To: "Aditivos e Contratos" <usuario@exemplo.gov.br>, 
+        =?iso-8859-1?B?VGhvbek=?= <usuario@exemplo.gov.br> 
+References: 
+In-Reply-To: 
+Date: Fri, 11 Dec 2026 11:35:36 -0300 
+Organization: Prefeitura de exemplo 
+Message-ID: <003701dd897d$3b4be5d0$b1e3b170$@exemplo.gov.br> 
+MIME-Version: 1.0 
+Content-Type: multipart/related; 
+ boundary="----=_NextPart_000_0038_01DD8964.15FF9830" 
+X-Mailer: Microsoft Outlook 16.0 
+Thread-Index: Ad2JfGu57R4YqPO1R3G1ujnZbOmdxwAAB8nA 
+Content-Language: pt-br 
+X-AV-Checked: ClamAV using ClamSMTP 
+X-Proofpoint-Reinject: loops=2 maxloops=12 
+X-Proofpoint-GUID: 3h8QSTC3NUyl53JccFX5GwhLPF-6LULo 
+X-CLX-Shades: MLX 
+X-Authority-Analysis: v=2.4 cv=KILPn1Fo c=1 sm=1 tr=0 ts=6b1c0b67 cx=c_pps 
+ a=9ovLX2gqxM1Y+/WlvpiO6Q==:117 a=n2Nrc3ZDnrXK51aSxIGhMA==:17 
+ a=pUM-KoujPXoA:10 a=Mrz3sjv-sVQA:10 a=LLPZWm0_0O8A:10 a=PKY_tvQF4IAA:10 
+ a=Kan8h273Bse8B8Jy5C1n:22 a=-tcHWl9DhzVTOXHuM9Kq:22 a=mZd4PVCeY6Xe3j36CUJW:22 
+ a=DAwyPP_o2Byb1YXLmDAA:9 a=qRbg0lyutNSTuNoNacQA:9 a=wPNLvfGTeEIA:10 
+ a=yMhMjlubAAAA:8 a=SSmOFEACAAAA:8 a=63Ld7XG-alG1LkG2ajsA:9 
+ a=E8yiGpohrkmMCP2T:21 a=gKO2Hq4RSVkA:10 a=UiCQ7L4-1S4A:10 a=hTZeC7Yk6K0A:10 
