@@ -258,3 +258,95 @@ def test_processor_with_ocr_api_survives_pickle():
     assert restored.config == processor.config
     assert restored._breaker is not None
     assert restored.ocr_backend_stats() == {"breaker_opens": restored._breaker.opens}
+
+
+def _backend_lines(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("OCR backends for document:")]
+
+
+def test_routed_image_logs_its_backends(caplog):
+    import logging
+
+    processor = _processor()
+    processor._ocr_api_client.detect_document_text.return_value = _response("texto da imagem")
+
+    with caplog.at_level(logging.INFO):
+        assert processor.extract_text_from_image(_page()) == "texto da imagem"
+
+    assert _backend_lines(caplog) == ["OCR backends for document: pages_ocr_api=1"]
+
+
+def test_routed_image_logs_the_textract_fallback(caplog):
+    import logging
+
+    processor = _processor()
+    processor._ocr_api_client.detect_document_text.side_effect = _client_error("InternalServerError")
+
+    with caplog.at_level(logging.INFO):
+        assert processor.extract_text_from_image(_page()) == "texto do textract"
+
+    assert _backend_lines(caplog) == ["OCR backends for document: fallback_server_error=1 pages_textract=1"]
+
+
+def test_image_not_routed_logs_no_backends(caplog):
+    import logging
+
+    processor = _processor(percent=0)
+
+    with caplog.at_level(logging.INFO):
+        assert processor.extract_text_from_image(_page()) == "texto do textract"
+
+    assert _backend_lines(caplog) == []
+
+
+def test_backend_line_counts_only_the_pages_of_its_own_document(monkeypatch, caplog):
+    import logging
+    import threading
+
+    processor = _processor()
+    other_done = threading.Event()
+
+    def detect(**kwargs):
+        if threading.current_thread().name == "other":
+            raise _client_error("InternalServerError")
+        return _response("pagina")
+
+    def convert(path, first_page, last_page, **kw):
+        if path == "a.pdf" and first_page == 2:
+            assert other_done.wait(5)
+        return [_page()]
+
+    processor._ocr_api_client.detect_document_text.side_effect = detect
+    monkeypatch.setattr(ocr_module, "_pdf_page_count", lambda path: 2 if path == "a.pdf" else 1)
+    monkeypatch.setattr(ocr_module, "convert_from_path", convert)
+
+    def run_other():
+        processor.extract_text_from_pdf_by_pages("b.pdf")
+        other_done.set()
+
+    with caplog.at_level(logging.INFO):
+        first = threading.Thread(target=processor.extract_text_from_pdf_by_pages, args=("a.pdf",), name="first")
+        other = threading.Thread(target=run_other, name="other")
+        first.start()
+        other.start()
+        first.join(10)
+        other.join(10)
+
+    assert sorted(_backend_lines(caplog)) == [
+        "OCR backends for document: fallback_server_error=1 pages_textract=1",
+        "OCR backends for document: pages_ocr_api=2",
+    ]
+
+
+def test_selected_pages_log_their_backends(monkeypatch, caplog):
+    import logging
+
+    processor = _processor()
+    processor._ocr_api_client.detect_document_text.side_effect = [_response("pagina 2"), _client_error("InternalServerError")]
+    monkeypatch.setattr(ocr_module, "convert_from_path", lambda path, **kw: [_page()])
+
+    with caplog.at_level(logging.INFO):
+        pages = processor.extract_text_from_pdf_page_indices("edital.pdf", [1, 3])
+
+    assert pages == {1: "pagina 2", 3: "texto do textract"}
+    assert _backend_lines(caplog) == ["OCR backends for document: fallback_server_error=1 pages_ocr_api=1 pages_textract=1"]
