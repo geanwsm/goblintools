@@ -757,6 +757,14 @@ The PDF's font maps character codes to custom glyph names with no working `/ToUn
 
 ---
 
+## Release highlights (0.18.3)
+
+The ``OCR backends for document: ...`` log line now accounts for every OCR page, so its totals can be reconciled with the OCR API and Textract request counts.
+
+- **Counted per document on the calling thread**: the line reports only the pages of its own document. Before, it was the difference of a process-wide counter, so documents processed in parallel threads (one ``TextExtractor`` shared by several workers) added each other's pages to their lines.
+- **Standalone images and selected pages**: ``extract_text_from_image`` and ``extract_text_from_pdf_page_indices`` (the per-page fallback for pages PyPDF could not read or with a broken text layer) also log the line when the document is routed to the OCR API.
+- **``breaker_opens`` left out of the line**: opening the circuit breaker is a process-wide event, not a document's; ``ocr_backend_stats()`` still reports it.
+
 ## Release highlights (0.18.2)
 
 Fewer false alarms of a broken text layer, so legitimate pages are not sent to OCR. On four samples of production PDFs that raised the alarm (341 files, distinct editais in each sample), OCR went from 7,211 pages to 795; every remaining page is a real case (glyph names, punctuation or control-character substitution, shifted-font cipher, poor or mirrored embedded OCR, a scanned page without text), and no page that 0.18.1 left alone is sent now. The rejected alarms were bid logs, price, unit, budget-code and traffic tables, summaries and separators, signature blocks, e-mail printouts, wrapped marketplace links, keyboard drawings, equations, CAD drawings and all-caps text with lowercase accents.
