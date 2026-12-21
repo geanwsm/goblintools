@@ -150,6 +150,7 @@ def _load_local_ocr():
 
 class OCRProcessor(ThreadLocalStateMixin):
     last_failed_pages = ThreadLocalAttribute(dict)
+    _document_stats = ThreadLocalAttribute(Counter)
 
     def __init__(self, config: OCRConfig):
         self.config = config
@@ -283,6 +284,14 @@ class OCRProcessor(ThreadLocalStateMixin):
     def _count(self, key: str, amount: int = 1) -> None:
         with self._stats_lock:
             self._stats[key] += amount
+        self._document_stats[key] += amount
+
+    def _start_document_stats(self) -> None:
+        self._document_stats = Counter()
+
+    def _log_document_stats(self) -> None:
+        stats = self._document_stats
+        logger.info("OCR backends for document: %s", " ".join(f"{k}={v}" for k, v in sorted(stats.items()) if v))
 
     def ocr_backend_stats(self) -> Dict[str, int]:
         with self._stats_lock:
@@ -395,7 +404,11 @@ class OCRProcessor(ThreadLocalStateMixin):
             if self._use_aws_effective:
                 pixels = np.asarray(image)
                 use_ocr_api = self.routes_to_ocr_api(hashlib.sha256(pixels.tobytes()).hexdigest())
+                if use_ocr_api:
+                    self._start_document_stats()
                 text, reason = self._process_page_aws_with_reason(pixels, use_ocr_api)
+                if use_ocr_api:
+                    self._log_document_stats()
                 if reason:
                     self.last_failed_pages[0] = reason
                 return (text or "").strip()
@@ -482,7 +495,8 @@ class OCRProcessor(ThreadLocalStateMixin):
         skip = frozenset(known)
         if self._use_aws_effective:
             use_ocr_api = self.routes_to_ocr_api(str(pdf_path))
-            before = self.ocr_backend_stats() if use_ocr_api else None
+            if use_ocr_api:
+                self._start_document_stats()
             pages: List[str] = []
             for index, image in self._iter_page_images(pdf_path, skip):
                 if image is None:
@@ -492,10 +506,8 @@ class OCRProcessor(ThreadLocalStateMixin):
                 if reason:
                     self.last_failed_pages[index] = reason
                 pages.append(text or "")
-            if before is not None:
-                after = self.ocr_backend_stats()
-                delta = {k: v - before.get(k, 0) for k, v in after.items() if v - before.get(k, 0)}
-                logger.info("OCR backends for document: %s", " ".join(f"{k}={v}" for k, v in sorted(delta.items())))
+            if use_ocr_api:
+                self._log_document_stats()
             return pages
 
         if not self._local_ocr_available():
@@ -541,6 +553,9 @@ class OCRProcessor(ThreadLocalStateMixin):
         if not self._use_aws_effective and not self._local_ocr_available():
             return out
         use_ocr_api = self.routes_to_ocr_api(str(pdf_path))
+        log_backends = use_ocr_api and self._use_aws_effective
+        if log_backends:
+            self._start_document_stats()
         for idx in page_indices:
             if idx < 0:
                 continue
@@ -566,4 +581,6 @@ class OCRProcessor(ThreadLocalStateMixin):
             else:
                 text = self._process_page_local(image)
             out[idx] = (text or "").strip()
+        if log_backends:
+            self._log_document_stats()
         return out
