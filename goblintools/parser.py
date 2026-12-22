@@ -1056,6 +1056,7 @@ class TextExtractor(ThreadLocalStateMixin):
         ocr_timeout_s: Optional[float] = None,
         ocr_min_confidence: Optional[float] = None,
         ocr_shadow_rate: float = 0.0,
+        ocr_coverage_check: Optional[bool] = None,
     ):
         """
         Initialize the text extractor.
@@ -1105,6 +1106,8 @@ class TextExtractor(ThreadLocalStateMixin):
                 overrides["ocr_timeout_s"] = ocr_timeout_s
             if ocr_min_confidence is not None:
                 overrides["ocr_min_confidence"] = ocr_min_confidence
+            if ocr_coverage_check is not None:
+                overrides["ocr_coverage_check"] = ocr_coverage_check
             self.config.ocr = dataclasses.replace(self.config.ocr, **overrides)
 
         if suppress_warnings is not None:

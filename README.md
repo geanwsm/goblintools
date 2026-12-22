@@ -284,14 +284,16 @@ extractor = TextExtractor(
     ocr_traffic_percent=5,       # share of documents sent to the endpoint
     ocr_timeout_s=10.0,          # read timeout per page (connect timeout: 2 s)
     ocr_min_confidence=96.0,     # pages below this mean line confidence go to Textract
+    ocr_coverage_check=True,     # pages whose ink lies outside the detected lines go to Textract
 )
 ```
 
 - **Routing is per document**: `sha256(pdf path) % 100 < ocr_traffic_percent`, so a whole document goes to the same backend and the choice is deterministic. Standalone images are routed by the hash of their pixels. With `ocr_endpoint_url` unset (the default) or `ocr_traffic_percent=0`, nothing changes.
 - **One attempt per page** on the endpoint (no retries). The page goes to Textract, through the same retry path as any Textract page, when the endpoint returns a 5xx, a throttling error (`ThrottlingException`, `ProvisionedThroughputExceededException`), times out or cannot be reached, or when the page's mean line confidence (weighted by characters) is below `ocr_min_confidence`. Empty pages are accepted as they are.
+- **Lines the endpoint did not detect** (`ocr_coverage_check`, default on): a page can come back with high confidence and still miss whole lines (a slightly skewed or curved scan, a photographed contract, a notarial stamp), because the detector drops them before recognition. The page goes to Textract (`fallback_low_coverage`) when, on a grayscale copy at most 1,000 px wide, at least `ocr_coverage_uncovered_alone` (0.7) of the ink lies outside the returned `LINE` boxes, or at least `ocr_coverage_uncovered` (0.35) does and at least `ocr_coverage_low_lines` (3%) of the lines have confidence below `ocr_coverage_low_confidence` (80). Pages without line geometry or without ink are not checked. On 355 measured pages (the 348-page golden set plus 13 pages reported by a client) with Textract as reference, pages losing more than 15% of the text went from 28 to 15 and the mean loss from 3.3% to 2.0%, with 16% of the pages on Textract instead of 3%.
 - **Invalid input is not retried on Textract**: `InvalidParameterException`, `BadDocumentException`, `UnsupportedDocumentException` and `DocumentTooLargeException` from the endpoint put the page in `failed_pages` as `rejected:<code>`.
 - **Circuit breaker per process and endpoint**: after `ocr_breaker_failures` failures (default 5) within `ocr_breaker_window_s` (60 s), every page goes straight to Textract for `ocr_breaker_open_s` (120 s); then a single probe call decides whether to close it again.
-- **Counters**: `extractor.ocr_handler.ocr_backend_stats()` returns pages per backend (`pages_ocr_api`, `pages_textract`), fallbacks by reason (`fallback_low_confidence`, `fallback_server_error`, `fallback_throttled`, `fallback_timeout`, `fallback_connection`, `fallback_breaker_open`, `fallback_error`), `ocr_api_rejected` and `breaker_opens`. Each routed PDF also logs its per-document counts, never page content.
+- **Counters**: `extractor.ocr_handler.ocr_backend_stats()` returns pages per backend (`pages_ocr_api`, `pages_textract`), fallbacks by reason (`fallback_low_confidence`, `fallback_low_coverage`, `fallback_server_error`, `fallback_throttled`, `fallback_timeout`, `fallback_connection`, `fallback_breaker_open`, `fallback_error`), `ocr_api_rejected` and `breaker_opens`. Each routed PDF also logs its per-document counts, never page content.
 - The endpoint client signs requests with the same credentials as Textract (boto3 requires them); the endpoint may ignore the signature.
 - **Shadow mode** (`ocr_shadow_rate`, a fraction from 0 to 1, default 0): a sample of the pages served by Textract (not the ones routed to the endpoint) is also sent to the endpoint in the background, only to measure. It never delays the real extraction: a bounded queue (`ocr_shadow_queue_size`, 50) and `ocr_shadow_threads` (2) background threads; a full queue drops the sample (`shadow_dropped`); one attempt, no retry, no fallback. Each sample compares the two texts with a light check (CNPJ/CPF with check digit, R$ amounts, dates and quantities present in one text and missing in the other, token F1, endpoint latency, and how many pages would fall below `ocr_min_confidence`). Aggregated counters and histograms (`shadow_*`) are in `ocr_backend_stats()` and logged every 50 samples as `OCR shadow: key=value ...`, never the text.
 
@@ -756,6 +758,12 @@ The PDF's font maps character codes to custom glyph names with no working `/ToUn
 - **Out of scope**: Real-time streaming, document conversion to other formats, indexing/search, web scraping. OCR requires Tesseract (local) or AWS credentials (cloud). Table extraction from pure scans (Textract TABLES / img2table) is not included yet. Acting on `last_extraction_report` (e.g. writing `null` instead of a wrong value) is the consumer's responsibility.
 
 ---
+
+## Release highlights (0.18.4)
+
+Pages the OCR endpoint read only in part now go to Textract.
+
+- **Coverage check** (`ocr_coverage_check`, default on): after the confidence check, the page is compared with the endpoint's `LINE` boxes. When most of its ink lies outside them, or a good part does and some lines have low confidence, the page goes to Textract and counts as `fallback_low_coverage`. It catches the silent losses of skewed or curved scans, where the lines the endpoint returns are right (so the mean confidence stays above 96) and whole paragraphs are missing. Thresholds: `ocr_coverage_uncovered_alone` (0.7), `ocr_coverage_uncovered` (0.35), `ocr_coverage_low_lines` (0.03) and `ocr_coverage_low_confidence` (80). `TextExtractor(ocr_coverage_check=False)` turns it off.
 
 ## Release highlights (0.18.3)
 
