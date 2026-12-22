@@ -32,6 +32,11 @@ class OCRConfig:
     ocr_shadow_rate: float = 0.0
     ocr_shadow_queue_size: int = 50
     ocr_shadow_threads: int = 2
+    ocr_coverage_check: bool = True
+    ocr_coverage_low_confidence: float = 80.0
+    ocr_coverage_low_lines: float = 0.03
+    ocr_coverage_uncovered: float = 0.35
+    ocr_coverage_uncovered_alone: float = 0.7
 
 @dataclass
 class ArchiveLimits:

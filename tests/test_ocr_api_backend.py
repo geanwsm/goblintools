@@ -350,3 +350,100 @@ def test_selected_pages_log_their_backends(monkeypatch, caplog):
 
     assert pages == {1: "pagina 2", 3: "texto do textract"}
     assert _backend_lines(caplog) == ["OCR backends for document: fallback_server_error=1 pages_ocr_api=1 pages_textract=1"]
+
+
+def _inked_page(rows):
+    page = Image.new("RGB", (1000, 1000), "white")
+    pixels = page.load()
+    for top in rows:
+        for y in range(top, top + 10):
+            for x in range(100, 900):
+                pixels[x, y] = (0, 0, 0)
+    return page
+
+
+def _line(text, top, confidence=99.0):
+    return {
+        "BlockType": "LINE",
+        "Text": text,
+        "Confidence": confidence,
+        "Geometry": {"BoundingBox": {"Left": 0.1, "Top": top / 1000, "Width": 0.8, "Height": 0.01}},
+    }
+
+
+ROWS = [100 + 40 * i for i in range(20)]
+
+
+def test_page_with_most_ink_outside_the_detected_lines_goes_to_textract():
+    processor = _processor()
+    processor._ocr_api_client.detect_document_text.return_value = {
+        "Blocks": [_line("titulo", ROWS[0]), _line("assinatura", ROWS[-1])]
+    }
+
+    text, reason = processor._process_page_aws_with_reason(_inked_page(ROWS), use_ocr_api=True)
+
+    assert (text, reason) == ("texto do textract", "")
+    stats = processor.ocr_backend_stats()
+    assert stats["fallback_low_coverage"] == 1
+    assert stats["pages_textract"] == 1
+    assert "pages_ocr_api" not in stats
+
+
+def test_page_whose_ink_is_covered_by_the_detected_lines_stays_on_the_ocr_api():
+    processor = _processor()
+    processor._ocr_api_client.detect_document_text.return_value = {
+        "Blocks": [_line(f"linha {i}", top) for i, top in enumerate(ROWS)]
+    }
+
+    text, reason = processor._process_page_aws_with_reason(_inked_page(ROWS), use_ocr_api=True)
+
+    assert reason == ""
+    assert text.startswith("linha 0")
+    processor._textract_client.detect_document_text.assert_not_called()
+
+
+def test_partly_uncovered_page_goes_to_textract_only_with_low_confidence_lines():
+    covered = ROWS[:12]
+    confident = {"Blocks": [_line(f"linha {i}", top) for i, top in enumerate(covered)]}
+    doubtful = {"Blocks": [_line(f"linha {i}", top, 70.0 if i == 0 else 99.0) for i, top in enumerate(covered)]}
+
+    confident_processor = _processor()
+    confident_processor._ocr_api_client.detect_document_text.return_value = confident
+    doubtful_processor = _processor()
+    doubtful_processor._ocr_api_client.detect_document_text.return_value = doubtful
+
+    assert confident_processor._process_page_aws_with_reason(_inked_page(ROWS), use_ocr_api=True)[1] == ""
+    confident_processor._textract_client.detect_document_text.assert_not_called()
+    assert doubtful_processor._process_page_aws_with_reason(_inked_page(ROWS), use_ocr_api=True) == ("texto do textract", "")
+    assert doubtful_processor.ocr_backend_stats()["fallback_low_coverage"] == 1
+
+
+def test_coverage_check_is_skipped_when_lines_have_no_geometry():
+    processor = _processor()
+    processor._ocr_api_client.detect_document_text.return_value = _response("sem caixa")
+
+    assert processor._process_page_aws_with_reason(_inked_page(ROWS), use_ocr_api=True) == ("sem caixa", "")
+
+
+def test_coverage_check_can_be_turned_off():
+    processor = _processor(ocr_coverage_check=False)
+    processor._ocr_api_client.detect_document_text.return_value = {"Blocks": [_line("titulo", ROWS[0])]}
+
+    assert processor._process_page_aws_with_reason(_inked_page(ROWS), use_ocr_api=True) == ("titulo", "")
+    processor._textract_client.detect_document_text.assert_not_called()
+
+
+def test_coverage_thresholds_are_configurable():
+    processor = _processor(ocr_coverage_uncovered_alone=0.99)
+    processor._ocr_api_client.detect_document_text.return_value = {"Blocks": [_line("titulo", ROWS[0])]}
+
+    assert processor._process_page_aws_with_reason(_inked_page(ROWS), use_ocr_api=True) == ("titulo", "")
+
+
+def test_text_extractor_can_turn_the_coverage_check_off():
+    from goblintools.parser import TextExtractor
+
+    common = dict(ocr_handler=True, use_aws=True, aws_access_key="a", aws_secret_key="b", ocr_endpoint_url=ENDPOINT)
+
+    assert TextExtractor(**common).config.ocr.ocr_coverage_check is True
+    assert TextExtractor(**common, ocr_coverage_check=False).config.ocr.ocr_coverage_check is False

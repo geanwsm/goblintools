@@ -18,7 +18,7 @@ from botocore.exceptions import (
 from io import BytesIO
 from pathlib import Path
 from pdf2image import convert_from_path
-from PIL import Image
+from PIL import Image, ImageDraw
 from pypdf import PdfReader
 import multiprocessing
 from goblintools.circuit_breaker import breaker_for
@@ -70,6 +70,7 @@ STAT_PAGES_TEXTRACT = "pages_textract"
 STAT_OCR_API_REJECTED = "ocr_api_rejected"
 STAT_FALLBACK_PREFIX = "fallback_"
 FALLBACK_LOW_CONFIDENCE = "low_confidence"
+FALLBACK_LOW_COVERAGE = "low_coverage"
 FALLBACK_BREAKER_OPEN = "breaker_open"
 FALLBACK_THROTTLED = "throttled"
 FALLBACK_SERVER_ERROR = "server_error"
@@ -94,6 +95,40 @@ def _mean_confidence(lines: List[dict]) -> Optional[float]:
     if not chars:
         return None
     return sum(float(item.get('Confidence', 0.0)) * len(item['Text']) for item in lines) / chars
+
+
+_COVERAGE_SIDE_PX = 1000
+_COVERAGE_INK_LEVEL = 128
+_COVERAGE_MARGIN_X = 0.004
+_COVERAGE_MARGIN_Y = 0.3
+
+
+def _uncovered_ink(image, lines: List[dict]) -> Optional[float]:
+    boxes = [item.get('Geometry', {}).get('BoundingBox') for item in lines]
+    if not boxes or any(box is None for box in boxes):
+        return None
+    gray = image.convert('L')
+    gray.thumbnail((_COVERAGE_SIDE_PX, _COVERAGE_SIDE_PX))
+    ink = gray.point(lambda value: 255 if value < _COVERAGE_INK_LEVEL else 0)
+    total = ink.histogram()[255]
+    if not total:
+        return None
+    width, height = ink.size
+    draw = ImageDraw.Draw(ink)
+    for box in boxes:
+        left, top = float(box['Left']), float(box['Top'])
+        right, bottom = left + float(box['Width']), top + float(box['Height'])
+        margin_y = float(box['Height']) * _COVERAGE_MARGIN_Y
+        draw.rectangle(
+            (
+                (left - _COVERAGE_MARGIN_X) * width,
+                (top - margin_y) * height,
+                (right + _COVERAGE_MARGIN_X) * width,
+                (bottom + margin_y) * height,
+            ),
+            fill=0,
+        )
+    return ink.histogram()[255] / total
 
 
 @with_relaxed_pypdf_limits
@@ -305,7 +340,7 @@ class OCRProcessor(ThreadLocalStateMixin):
     def _fallback(self, reason: str) -> None:
         self._count(STAT_FALLBACK_PREFIX + reason)
 
-    def _try_ocr_api(self, img_bytes: bytes) -> Optional[Tuple[str, str]]:
+    def _try_ocr_api(self, img_bytes: bytes, image=None) -> Optional[Tuple[str, str]]:
         if not self._breaker.allow():
             self._fallback(FALLBACK_BREAKER_OPEN)
             return None
@@ -340,8 +375,23 @@ class OCRProcessor(ThreadLocalStateMixin):
         if confidence is not None and confidence < self.config.ocr_min_confidence:
             self._fallback(FALLBACK_LOW_CONFIDENCE)
             return None
+        if image is not None and self._misses_lines(image, lines):
+            self._fallback(FALLBACK_LOW_COVERAGE)
+            return None
         self._count(STAT_PAGES_OCR_API)
         return '\n'.join(item['Text'] for item in lines), ""
+
+    def _misses_lines(self, image, lines: List[dict]) -> bool:
+        config = self.config
+        if not config.ocr_coverage_check or not lines:
+            return False
+        uncovered = _uncovered_ink(image, lines)
+        if uncovered is None:
+            return False
+        if uncovered >= config.ocr_coverage_uncovered_alone:
+            return True
+        doubtful = sum(float(item.get('Confidence', 0.0)) < config.ocr_coverage_low_confidence for item in lines)
+        return uncovered >= config.ocr_coverage_uncovered and doubtful / len(lines) >= config.ocr_coverage_low_lines
 
     def _process_page_aws(self, image):
         return self._process_page_aws_with_reason(image)[0]
@@ -355,7 +405,7 @@ class OCRProcessor(ThreadLocalStateMixin):
             )
             return "", _OCR_FAILURE_TOO_LARGE
         if use_ocr_api:
-            outcome = self._try_ocr_api(img_bytes)
+            outcome = self._try_ocr_api(img_bytes, image)
             if outcome is not None:
                 return outcome
         self._count(STAT_PAGES_TEXTRACT)
