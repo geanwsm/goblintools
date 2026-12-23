@@ -2,6 +2,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
+import numpy as np
 from PIL import Image
 
 import goblintools.ocr_parser as ocr_module
@@ -447,3 +448,27 @@ def test_text_extractor_can_turn_the_coverage_check_off():
 
     assert TextExtractor(**common).config.ocr.ocr_coverage_check is True
     assert TextExtractor(**common, ocr_coverage_check=False).config.ocr.ocr_coverage_check is False
+
+
+@pytest.mark.parametrize("mode", ["RGB", "L"])
+def test_coverage_check_accepts_the_pixel_array_the_page_loops_pass(mode):
+    page = np.array(_inked_page(ROWS).convert(mode))
+    uncovered = _processor()
+    uncovered._ocr_api_client.detect_document_text.return_value = {"Blocks": [_line("titulo", ROWS[0])]}
+    covered = _processor()
+    covered._ocr_api_client.detect_document_text.return_value = {
+        "Blocks": [_line(f"linha {i}", top) for i, top in enumerate(ROWS)]
+    }
+
+    assert uncovered._process_page_aws_with_reason(page, use_ocr_api=True) == ("texto do textract", "")
+    assert uncovered.ocr_backend_stats()["fallback_low_coverage"] == 1
+    assert covered._process_page_aws_with_reason(page, use_ocr_api=True)[0].startswith("linha 0")
+    covered._textract_client.detect_document_text.assert_not_called()
+
+
+def test_extract_text_from_image_runs_the_coverage_check_on_a_pil_page():
+    processor = _processor()
+    processor._ocr_api_client.detect_document_text.return_value = {"Blocks": [_line("titulo", ROWS[0])]}
+
+    assert processor.extract_text_from_image(_inked_page(ROWS)) == "texto do textract"
+    assert processor.ocr_backend_stats()["fallback_low_coverage"] == 1

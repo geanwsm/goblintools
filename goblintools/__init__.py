@@ -24,4 +24,4 @@ __all__ = [
     'ArchiveLimits', 'ExtractionBudget',
     'extract_from_bytes', 'BytesExtractionResult',
 ]
-__version__ = '0.18.4'
+__version__ = '0.18.5'
