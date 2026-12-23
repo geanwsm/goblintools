@@ -759,6 +759,10 @@ The PDF's font maps character codes to custom glyph names with no working `/ToUn
 
 ---
 
+## Release highlights (0.18.5)
+
+Fixes the 0.18.4 coverage check on the page loops, which pass the page as a NumPy array: the check raised `AttributeError` and the file was left without text whenever the OCR endpoint answered. It now takes a PIL image or an array.
+
 ## Release highlights (0.18.4)
 
 Pages the OCR endpoint read only in part now go to Textract.

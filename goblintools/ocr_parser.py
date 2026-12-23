@@ -107,7 +107,8 @@ def _uncovered_ink(image, lines: List[dict]) -> Optional[float]:
     boxes = [item.get('Geometry', {}).get('BoundingBox') for item in lines]
     if not boxes or any(box is None for box in boxes):
         return None
-    gray = image.convert('L')
+    source = image if isinstance(image, Image.Image) else Image.fromarray(np.asarray(image))
+    gray = source.convert('L')
     gray.thumbnail((_COVERAGE_SIDE_PX, _COVERAGE_SIDE_PX))
     ink = gray.point(lambda value: 255 if value < _COVERAGE_INK_LEVEL else 0)
     total = ink.histogram()[255]
